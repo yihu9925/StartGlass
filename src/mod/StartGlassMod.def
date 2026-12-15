@@ -1,0 +1,4 @@
+LIBRARY StartGlassMod
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow PRIVATE

@@ -1,0 +1,17 @@
+# 构建产物
+build/
+*.o
+*.obj
+*.lib
+*.exp
+*.exe
+*.dll
+
+# 诊断日志
+*.log
+
+# 编辑器/系统杂物
+.vs/
+.vscode/
+Thumbs.db
+desktop.ini

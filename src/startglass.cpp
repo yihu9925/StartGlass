@@ -1,0 +1,851 @@
+// StartGlass - Windows 11 Start menu transparency tray host.
+// The embedded StartGlassMod DLL is injected into SearchHost.exe /
+// StartMenuExperienceHost.exe and styled via XAML diagnostics.
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <tlhelp32.h>
+#include <appmodel.h>
+#include <string>
+#include <vector>
+#include <map>
+#include <set>
+#include <algorithm>
+#include <cstdio>
+#include <cstdarg>
+#include <atomic>
+#include "resource.h"
+
+static const wchar_t* kClassName = L"StartGlassMainWindow";
+static const wchar_t* kMutexName = L"Local\\StartGlass_SingleInstance_7D2B";
+static const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static const wchar_t* kRunValue = L"StartGlass";
+static const wchar_t* kRegKey = L"Software\\StartGlass";
+
+static const UINT WM_TRAY_MSG = WM_APP + 1;
+static const UINT WM_APP_CMD = WM_APP + 2;
+
+enum CmdId { CMD_TOGGLE = 1, CMD_ENABLE, CMD_DISABLE, CMD_MODE, CMD_OPACITY, CMD_COLOR, CMD_LOG, CMD_EXIT, CMD_AUTOSTART };
+
+struct Settings {
+    bool enabled = true;
+    int mode = 0;              // 0 = clear, 1 = acrylic
+    int tintOpacity = 30;      // 0..100
+    DWORD tintColor = 0x202020;
+    bool log = false;
+};
+
+struct ConfigFile {
+    DWORD magic;
+    DWORD version;
+    DWORD size;
+    DWORD seq;
+    DWORD enabled;
+    DWORD active;
+    DWORD mode;
+    DWORD tintOpacity;
+    DWORD tintColor;
+    DWORD log;
+};
+static const DWORD kCfgMagic = 0x31434753;   // "SGC1"
+
+static HINSTANCE g_hInst = nullptr;
+static HWND g_hwnd = nullptr;
+static HANDLE g_mutex = nullptr;
+static HICON g_icon = nullptr;
+static UINT g_wmTaskbarCreated = 0;
+static bool g_trayAdded = false;
+static std::atomic<bool> g_running{ true };
+static std::atomic<bool> g_dirty{ false };
+static std::atomic<bool> g_active{ true };
+static bool g_logOn = false;
+static std::wstring g_logPath;
+static SRWLOCK g_logLock = SRWLOCK_INIT;
+
+static CRITICAL_SECTION g_lock;
+static Settings g_settings;
+static std::set<std::wstring> g_targetDirs;
+static DWORD g_seq = 0;
+
+// ---------------------------------------------------------------------------
+// Logging
+// ---------------------------------------------------------------------------
+
+static void Log(const wchar_t* fmt, ...) {
+    if (!g_logOn) return;
+    wchar_t msg[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnwprintf_s(msg, _countof(msg), _TRUNCATE, fmt, ap);
+    va_end(ap);
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t line[1200];
+    _snwprintf_s(line, _countof(line), _TRUNCATE, L"%04u-%02u-%02u %02u:%02u:%02u.%03u %ls\r\n",
+                 st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, msg);
+    AcquireSRWLockExclusive(&g_logLock);
+    HANDLE h = CreateFileW(g_logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD w = 0;
+        WriteFile(h, line, (DWORD)(wcslen(line) * sizeof(wchar_t)), &w, nullptr);
+        CloseHandle(h);
+    }
+    ReleaseSRWLockExclusive(&g_logLock);
+}
+
+// ---------------------------------------------------------------------------
+// Registry settings
+// ---------------------------------------------------------------------------
+
+static DWORD RegReadDword(HKEY key, const wchar_t* name, DWORD def) {
+    DWORD v = def, sz = sizeof(v), type = 0;
+    if (RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<LPBYTE>(&v), &sz) != ERROR_SUCCESS ||
+        type != REG_DWORD || sz != sizeof(v)) {
+        return def;
+    }
+    return v;
+}
+
+static void ClampSettings(Settings& s) {
+    if (s.tintOpacity < 0) s.tintOpacity = 0;
+    if (s.tintOpacity > 100) s.tintOpacity = 100;
+    if (s.mode < 0 || s.mode > 1) s.mode = 0;
+    s.tintColor &= 0xFFFFFF;
+}
+
+static Settings LoadSettings() {
+    Settings s;
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRegKey, 0, KEY_READ, &k) == ERROR_SUCCESS) {
+        s.enabled = RegReadDword(k, L"Enabled", 1) != 0;
+        s.mode = (int)RegReadDword(k, L"Mode", 0);
+        s.tintOpacity = (int)RegReadDword(k, L"TintOpacity", 30);
+        s.tintColor = RegReadDword(k, L"TintColor", 0x202020);
+        s.log = RegReadDword(k, L"Log", 0) != 0;
+        RegCloseKey(k);
+    }
+    ClampSettings(s);
+    return s;
+}
+
+static void SaveSettings(const Settings& s) {
+    HKEY k = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRegKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS)
+        return;
+    auto set = [&](const wchar_t* name, DWORD v) {
+        RegSetValueExW(k, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&v), sizeof(v));
+    };
+    set(L"Enabled", s.enabled ? 1 : 0);
+    set(L"Mode", (DWORD)s.mode);
+    set(L"TintOpacity", (DWORD)s.tintOpacity);
+    set(L"TintColor", s.tintColor);
+    set(L"Log", s.log ? 1 : 0);
+    RegCloseKey(k);
+}
+
+static bool IsAutostart() {
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_READ, &k) != ERROR_SUCCESS) return false;
+    wchar_t buf[1024] = {};
+    DWORD sz = sizeof(buf), type = 0;
+    LONG r = RegQueryValueExW(k, kRunValue, nullptr, &type, reinterpret_cast<LPBYTE>(buf), &sz);
+    RegCloseKey(k);
+    return r == ERROR_SUCCESS && type == REG_SZ;
+}
+
+static bool SetAutostart(bool on) {
+    HKEY k = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS)
+        return false;
+    bool ok = true;
+    if (on) {
+        wchar_t exe[MAX_PATH] = {};
+        DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        if (n == 0 || n >= MAX_PATH) {
+            ok = false;
+        } else {
+            std::wstring val = L"\"" + std::wstring(exe) + L"\"";
+            ok = RegSetValueExW(k, kRunValue, 0, REG_SZ, reinterpret_cast<const BYTE*>(val.c_str()),
+                                (DWORD)((val.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+        }
+    } else {
+        LONG r = RegDeleteValueW(k, kRunValue);
+        ok = (r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND);
+    }
+    RegCloseKey(k);
+    return ok;
+}
+
+// ---------------------------------------------------------------------------
+// Config file shared with the mod (per target process data dir)
+// ---------------------------------------------------------------------------
+
+static bool WriteConfigTo(const std::wstring& dir) {
+    if (dir.empty()) return false;
+    ConfigFile c{};
+    EnterCriticalSection(&g_lock);
+    c.magic = kCfgMagic;
+    c.version = 1;
+    c.size = sizeof(c);
+    c.seq = ++g_seq;
+    c.enabled = g_settings.enabled ? 1 : 0;
+    c.active = g_active ? 1 : 0;
+    c.mode = (DWORD)g_settings.mode;
+    c.tintOpacity = (DWORD)g_settings.tintOpacity;
+    c.tintColor = g_settings.tintColor;
+    c.log = g_settings.log ? 1 : 0;
+    LeaveCriticalSection(&g_lock);
+
+    std::wstring tmp = dir + L"\\config.tmp";
+    std::wstring dst = dir + L"\\config.bin";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD w = 0;
+    BOOL ok = WriteFile(h, &c, sizeof(c), &w, nullptr) && w == sizeof(c);
+    CloseHandle(h);
+    if (!ok) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+static void PublishToAllDirs() {
+    std::vector<std::wstring> dirs;
+    EnterCriticalSection(&g_lock);
+    for (const auto& d : g_targetDirs) dirs.push_back(d);
+    LeaveCriticalSection(&g_lock);
+    for (const auto& d : dirs) WriteConfigTo(d);
+}
+
+// ---------------------------------------------------------------------------
+// Mod DLL extraction / process helpers / injection
+// ---------------------------------------------------------------------------
+
+static std::wstring EnsureModDll(const std::wstring& dir) {
+    if (dir.empty()) return L"";
+    HRSRC res = FindResourceW(g_hInst, MAKEINTRESOURCEW(IDR_MOD_DLL), RT_RCDATA);
+    if (!res) {
+        Log(L"embedded mod resource missing");
+        return L"";
+    }
+    DWORD size = SizeofResource(g_hInst, res);
+    HGLOBAL hres = LoadResource(g_hInst, res);
+    const void* data = hres ? LockResource(hres) : nullptr;
+    if (!data || size == 0) return L"";
+
+    unsigned long long hash = 1469598103934665603ULL;
+    const unsigned char* p = static_cast<const unsigned char*>(data);
+    for (DWORD i = 0; i < size; ++i) {
+        hash ^= p[i];
+        hash *= 1099511628211ULL;
+    }
+    wchar_t fname[64];
+    _snwprintf_s(fname, _countof(fname), _TRUNCATE, L"StartGlassMod_%08X.dll", (unsigned)(hash & 0xFFFFFFFFu));
+    std::wstring path = dir + L"\\" + fname;
+
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad) &&
+        fad.nFileSizeLow == size && fad.nFileSizeHigh == 0) {
+        return path;
+    }
+
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        Log(L"cannot write mod dll %ls err=%lu", path.c_str(), GetLastError());
+        return L"";
+    }
+    DWORD w = 0;
+    BOOL ok = WriteFile(h, data, size, &w, nullptr) && w == size;
+    CloseHandle(h);
+    if (!ok) {
+        Log(L"mod dll write failed %ls", path.c_str());
+        return L"";
+    }
+    Log(L"extracted mod dll %ls (%lu bytes)", path.c_str(), (unsigned long)size);
+    return path;
+}
+
+static ULONGLONG ProcessCreationTime(HANDLE h) {
+    FILETIME c{}, e{}, k{}, u{};
+    if (!GetProcessTimes(h, &c, &e, &k, &u)) return 0;
+    ULARGE_INTEGER li;
+    li.LowPart = c.dwLowDateTime;
+    li.HighPart = c.dwHighDateTime;
+    return li.QuadPart;
+}
+
+static bool IsAppContainerProc(HANDLE hProc) {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(hProc, TOKEN_QUERY, &tok)) return false;
+    DWORD v = 0, sz = 0;
+    BOOL ok = GetTokenInformation(tok, TokenIsAppContainer, &v, sizeof(v), &sz);
+    CloseHandle(tok);
+    return ok && v != 0;
+}
+
+static std::wstring GetTargetDataDir(HANDLE hProc, bool appContainer) {
+    wchar_t base[MAX_PATH] = {};
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return L"";
+    std::wstring dir = base;
+    if (appContainer) {
+        wchar_t pfn[256] = {};
+        UINT len = _countof(pfn);
+        if (GetPackageFamilyName(hProc, &len, pfn) == ERROR_SUCCESS && pfn[0]) {
+            return dir + L"\\Packages\\" + pfn + L"\\AC\\StartGlass";
+        }
+    }
+    return dir + L"\\StartGlass";
+}
+
+static std::wstring LoadedModModule(DWORD pid) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    if (snap == INVALID_HANDLE_VALUE) return L"";
+    MODULEENTRY32W me{};
+    me.dwSize = sizeof(me);
+    std::wstring found;
+    for (BOOL ok = Module32FirstW(snap, &me); ok; ok = Module32NextW(snap, &me)) {
+        if (_wcsnicmp(me.szModule, L"StartGlassMod_", 14) == 0) {
+            found = me.szModule;
+            break;
+        }
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+static bool InjectDll(HANDLE hProc, const std::wstring& dllPath) {
+    if (dllPath.empty()) return false;
+    SIZE_T len = (dllPath.size() + 1) * sizeof(wchar_t);
+    LPVOID mem = VirtualAllocEx(hProc, nullptr, len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!mem) {
+        Log(L"VirtualAllocEx failed %lu", GetLastError());
+        return false;
+    }
+    if (!WriteProcessMemory(hProc, mem, dllPath.c_str(), len, nullptr)) {
+        Log(L"WriteProcessMemory failed %lu", GetLastError());
+        VirtualFreeEx(hProc, mem, 0, MEM_RELEASE);
+        return false;
+    }
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    LPTHREAD_START_ROUTINE loadLib =
+        reinterpret_cast<LPTHREAD_START_ROUTINE>(
+            reinterpret_cast<void*>(GetProcAddress(k32, "LoadLibraryW")));
+    HANDLE th = CreateRemoteThread(hProc, nullptr, 0, loadLib, mem, 0, nullptr);
+    if (!th) {
+        Log(L"CreateRemoteThread failed %lu", GetLastError());
+        VirtualFreeEx(hProc, mem, 0, MEM_RELEASE);
+        return false;
+    }
+    DWORD wait = WaitForSingleObject(th, 10000);
+    DWORD exitCode = 0;
+    GetExitCodeThread(th, &exitCode);
+    CloseHandle(th);
+    VirtualFreeEx(hProc, mem, 0, MEM_RELEASE);
+    bool ok = (wait == WAIT_OBJECT_0) && exitCode != 0;
+    if (!ok) Log(L"remote LoadLibrary failed wait=%lu exit=%lu", wait, exitCode);
+    return ok;
+}
+
+// ---------------------------------------------------------------------------
+// Watcher thread: inject into (new) SearchHost / StartMenuExperienceHost
+// ---------------------------------------------------------------------------
+
+static DWORD WINAPI WatcherProc(LPVOID) {
+    std::map<DWORD, ULONGLONG> injected;     // pid -> creation time
+    std::map<DWORD, ULONGLONG> nextTry;      // pid -> tick of next attempt after failure
+
+    for (;;) {
+        if (!g_running.load()) break;
+        if (g_dirty.exchange(false)) PublishToAllDirs();
+
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32W pe{};
+            pe.dwSize = sizeof(pe);
+            std::vector<std::pair<DWORD, std::wstring>> targets;
+            for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
+                if (_wcsicmp(pe.szExeFile, L"SearchHost.exe") == 0 ||
+                    _wcsicmp(pe.szExeFile, L"StartMenuExperienceHost.exe") == 0) {
+                    targets.emplace_back(pe.th32ProcessID, pe.szExeFile);
+                }
+            }
+            CloseHandle(snap);
+
+            for (auto it = injected.begin(); it != injected.end();) {
+                bool alive = false;
+                HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, it->first);
+                if (h) {
+                    alive = ProcessCreationTime(h) == it->second;
+                    CloseHandle(h);
+                }
+                if (!alive) {
+                    Log(L"target pid=%lu exited; will re-inject", it->first);
+                    it = injected.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            for (auto it = nextTry.begin(); it != nextTry.end();) {
+                bool alive = false;
+                HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, it->first);
+                if (h) {
+                    alive = ProcessCreationTime(h) != 0;
+                    CloseHandle(h);
+                }
+                if (!alive) it = nextTry.erase(it);
+                else ++it;
+            }
+
+            for (const auto& t : targets) {
+                DWORD pid = t.first;
+                if (injected.count(pid)) continue;
+                auto nt = nextTry.find(pid);
+                if (nt != nextTry.end() && GetTickCount64() < nt->second) continue;
+
+                HANDLE h = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_VM_OPERATION | PROCESS_VM_WRITE |
+                                       PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION |
+                                       PROCESS_TERMINATE,
+                                       FALSE, pid);
+                if (!h) {
+                    nextTry[pid] = GetTickCount64() + 5000;
+                    Log(L"OpenProcess %ls pid=%lu failed err=%lu", t.second.c_str(), pid, GetLastError());
+                    continue;
+                }
+                ULONGLONG ct = ProcessCreationTime(h);
+                bool ac = IsAppContainerProc(h);
+                std::wstring dir = GetTargetDataDir(h, ac);
+                bool ok = false;
+                bool adopted = false;
+                if (!dir.empty()) {
+                    CreateDirectoryW(dir.c_str(), nullptr);
+                    EnterCriticalSection(&g_lock);
+                    bool newlyAdded = g_targetDirs.insert(dir).second;
+                    LeaveCriticalSection(&g_lock);
+                    if (newlyAdded) Log(L"target dir %ls", dir.c_str());
+                    std::wstring dll = EnsureModDll(dir);
+                    WriteConfigTo(dir);
+                    if (!dll.empty()) {
+                        std::wstring want = dll.substr(dll.find_last_of(L'\\') + 1);
+                        std::wstring loaded = LoadedModModule(pid);
+                        if (loaded.empty()) {
+                            ok = InjectDll(h, dll);
+                        } else if (!_wcsicmp(loaded.c_str(), want.c_str())) {
+                            ok = true;
+                            adopted = true;
+                        } else {
+                            Log(L"mod update: %ls pid=%lu has %ls, want %ls; restarting target",
+                                t.second.c_str(), pid, loaded.c_str(), want.c_str());
+                            if (TerminateProcess(h, 0)) {
+                                Log(L"restarted %ls pid=%lu for mod update", t.second.c_str(), pid);
+                            } else {
+                                Log(L"TerminateProcess %ls pid=%lu failed err=%lu",
+                                    t.second.c_str(), pid, GetLastError());
+                            }
+                        }
+                    }
+                }
+                CloseHandle(h);
+                if (ok) {
+                    injected[pid] = ct;
+                    nextTry.erase(pid);
+                    if (adopted) {
+                        Log(L"mod already loaded in %ls pid=%lu", t.second.c_str(), pid);
+                    } else {
+                        Log(L"injected %ls pid=%lu appcontainer=%d dir=%ls",
+                            t.second.c_str(), pid, (int)ac, dir.c_str());
+                    }
+                } else {
+                    nextTry[pid] = GetTickCount64() + 5000;
+                }
+            }
+        }
+        for (int i = 0; i < 10 && g_running.load(); ++i) Sleep(50);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Tray UI
+// ---------------------------------------------------------------------------
+
+static void UpdateTrayTooltip() {
+    if (!g_trayAdded) return;
+    Settings s;
+    EnterCriticalSection(&g_lock);
+    s = g_settings;
+    LeaveCriticalSection(&g_lock);
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_TIP;
+    _snwprintf_s(nid.szTip, _countof(nid.szTip), _TRUNCATE, L"StartGlass - %ls",
+                 s.enabled ? L"透明效果已启用" : L"透明效果已关闭");
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+static void AddTrayIcon() {
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY_MSG;
+    nid.hIcon = g_icon;
+    _snwprintf_s(nid.szTip, _countof(nid.szTip), _TRUNCATE, L"StartGlass");
+    g_trayAdded = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
+    Log(L"tray add: %s", g_trayAdded ? L"ok" : L"failed");
+    UpdateTrayTooltip();
+}
+
+static void RemoveTrayIcon() {
+    if (!g_trayAdded) return;
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_hwnd;
+    nid.uID = 1;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+    g_trayAdded = false;
+}
+
+static void PublishSettings() {
+    PublishToAllDirs();
+    UpdateTrayTooltip();
+}
+
+static bool IsLowIntegrityProcess() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    DWORD needed = 0;
+    GetTokenInformation(token, TokenIntegrityLevel, nullptr, 0, &needed);
+    std::vector<BYTE> buf(needed);
+    bool low = false;
+    if (needed && GetTokenInformation(token, TokenIntegrityLevel, buf.data(), needed, &needed)) {
+        auto* label = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(buf.data());
+        if (label->Label.Sid) {
+            UCHAR sub = *GetSidSubAuthorityCount(label->Label.Sid);
+            if (sub > 0) {
+                DWORD rid = *GetSidSubAuthority(label->Label.Sid, sub - 1);
+                low = rid < SECURITY_MANDATORY_MEDIUM_RID;
+            }
+        }
+    }
+    CloseHandle(token);
+    return low;
+}
+
+static void ApplyCmd(int cmd, int arg) {
+    if (cmd == CMD_EXIT) {
+        DestroyWindow(g_hwnd);
+        return;
+    }
+    if (cmd == CMD_AUTOSTART) {
+        SetAutostart(arg != 0);
+        return;
+    }
+    bool changed = false;
+    Settings snapshot;
+    EnterCriticalSection(&g_lock);
+    switch (cmd) {
+    case CMD_TOGGLE:
+        g_settings.enabled = !g_settings.enabled;
+        changed = true;
+        break;
+    case CMD_ENABLE:
+        if (!g_settings.enabled) { g_settings.enabled = true; changed = true; }
+        break;
+    case CMD_DISABLE:
+        if (g_settings.enabled) { g_settings.enabled = false; changed = true; }
+        break;
+    case CMD_MODE:
+        if (arg < 0 || arg > 1) arg = 0;
+        if (g_settings.mode != arg) { g_settings.mode = arg; changed = true; }
+        break;
+    case CMD_OPACITY:
+        if (arg < 0) arg = 0;
+        if (arg > 100) arg = 100;
+        if (g_settings.tintOpacity != arg) { g_settings.tintOpacity = arg; changed = true; }
+        break;
+    case CMD_COLOR:
+        if (g_settings.tintColor != (DWORD)(arg & 0xFFFFFF)) {
+            g_settings.tintColor = (DWORD)(arg & 0xFFFFFF);
+            changed = true;
+        }
+        break;
+    case CMD_LOG:
+        if (g_settings.log != (arg != 0)) {
+            g_settings.log = arg != 0;
+            g_logOn = g_settings.log;
+            changed = true;
+        }
+        break;
+    }
+    snapshot = g_settings;
+    LeaveCriticalSection(&g_lock);
+    if (changed) {
+        SaveSettings(snapshot);
+        PublishSettings();
+        Log(L"settings enabled=%d mode=%d tint=%d color=%06lX log=%d",
+            (int)snapshot.enabled, snapshot.mode, snapshot.tintOpacity,
+            (unsigned long)snapshot.tintColor, (int)snapshot.log);
+    }
+}
+
+static void ShowTrayMenu() {
+    Settings s;
+    EnterCriticalSection(&g_lock);
+    s = g_settings;
+    LeaveCriticalSection(&g_lock);
+
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING | (s.enabled ? MF_CHECKED : 0), IDM_ENABLE, L"启用透明效果");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (s.mode == 0 ? MF_CHECKED : 0), IDM_MODE_CLEAR, L"完全透明");
+    AppendMenuW(menu, MF_STRING | (s.mode == 1 ? MF_CHECKED : 0), IDM_MODE_ACRYLIC, L"亚克力模糊");
+    HMENU sub = CreatePopupMenu();
+    const int levels[] = { 10, 20, 30, 40, 50, 60, 70, 80 };
+    for (int lv : levels) {
+        wchar_t label[32];
+        _snwprintf_s(label, _countof(label), _TRUNCATE, L"%d%%", lv);
+        AppendMenuW(sub, MF_STRING | (s.mode == 1 && s.tintOpacity == lv ? MF_CHECKED : 0),
+                    IDM_OPACITY_BASE + lv, label);
+    }
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)sub, L"亚克力浓度");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (IsAutostart() ? MF_CHECKED : 0), IDM_AUTOSTART, L"开机自启");
+    AppendMenuW(menu, MF_STRING | (s.log ? MF_CHECKED : 0), IDM_LOG, L"写入日志");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, IDM_EXIT, L"退出");
+
+    POINT pt;
+    GetCursorPos(&pt);
+    SetForegroundWindow(g_hwnd);
+    TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, g_hwnd, nullptr);
+    PostMessageW(g_hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+}
+
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_TRAY_MSG) {
+        if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
+            ShowTrayMenu();
+        } else if (lp == WM_LBUTTONDBLCLK) {
+            ApplyCmd(CMD_TOGGLE, 0);
+        }
+        return 0;
+    }
+    if (msg == WM_APP_CMD) {
+        ApplyCmd((int)wp, (int)lp);
+        return 0;
+    }
+    if (msg == WM_COMMAND) {
+        int id = LOWORD(wp);
+        if (id == IDM_ENABLE) ApplyCmd(CMD_TOGGLE, 0);
+        else if (id == IDM_MODE_CLEAR) ApplyCmd(CMD_MODE, 0);
+        else if (id == IDM_MODE_ACRYLIC) ApplyCmd(CMD_MODE, 1);
+        else if (id >= IDM_OPACITY_BASE && id <= IDM_OPACITY_BASE + 100) ApplyCmd(CMD_OPACITY, id - IDM_OPACITY_BASE);
+        else if (id == IDM_AUTOSTART) ApplyCmd(CMD_AUTOSTART, IsAutostart() ? 0 : 1);
+        else if (id == IDM_LOG) {
+            bool on;
+            EnterCriticalSection(&g_lock);
+            on = g_settings.log;
+            LeaveCriticalSection(&g_lock);
+            ApplyCmd(CMD_LOG, on ? 0 : 1);
+        } else if (id == IDM_EXIT) ApplyCmd(CMD_EXIT, 0);
+        return 0;
+    }
+    if (g_wmTaskbarCreated != 0 && msg == g_wmTaskbarCreated) {
+        g_trayAdded = false;
+        AddTrayIcon();
+        return 0;
+    }
+    switch (msg) {
+    case WM_QUERYENDSESSION:
+        return TRUE;
+    case WM_ENDSESSION:
+        if (wp != 0) {
+            g_active = false;
+            PublishSettings();
+        }
+        return 0;
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        g_running = false;
+        g_active = false;
+        PublishToAllDirs();
+        RemoveTrayIcon();
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
+    g_hInst = hInst;
+    InitializeCriticalSection(&g_lock);
+
+    if (IsLowIntegrityProcess()) {
+        MessageBoxW(nullptr,
+                    L"StartGlass 正在以低完整性级别（Low IL）运行，无法访问开始菜单进程，托盘图标也可能无法显示。\n\n"
+                    L"这通常是因为程序位于受限制的目录（例如开发工作区、沙箱目录）。\n"
+                    L"请把 StartGlass.exe 复制到本地普通目录后再运行，例如：\n"
+                    L"%LOCALAPPDATA%\\StartGlass\\StartGlass.exe",
+                    L"StartGlass", MB_ICONWARNING | MB_OK | MB_SETFOREGROUND);
+        return 1;
+    }
+
+    int argc = 0;
+    wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+
+    std::vector<std::pair<int, int>> cmds;
+    bool cliAutostart = false, cliNoAutostart = false, cliLog = false, cliNoLog = false;
+    bool cliExit = false;
+    std::wstring logFileArg;
+
+    for (int i = 1; i < argc; ++i) {
+        std::wstring a = argv[i];
+        if (a == L"--toggle") cmds.push_back({ CMD_TOGGLE, 0 });
+        else if (a == L"--enable") cmds.push_back({ CMD_ENABLE, 0 });
+        else if (a == L"--disable") cmds.push_back({ CMD_DISABLE, 0 });
+        else if (a == L"--mode" && i + 1 < argc) {
+            std::wstring m = argv[++i];
+            int v = (m == L"acrylic" || m == L"1") ? 1 : 0;
+            cmds.push_back({ CMD_MODE, v });
+        } else if (a == L"--opacity" && i + 1 < argc) {
+            cmds.push_back({ CMD_OPACITY, _wtoi(argv[++i]) });
+        } else if (a == L"--color" && i + 1 < argc) {
+            wchar_t* end = nullptr;
+            DWORD c = (DWORD)wcstoul(argv[++i], &end, 16);
+            cmds.push_back({ CMD_COLOR, (int)(c & 0xFFFFFF) });
+        } else if (a == L"--log") cliLog = true;
+        else if (a == L"--nolog") cliNoLog = true;
+        else if (a == L"--autostart") cliAutostart = true;
+        else if (a == L"--no-autostart") cliNoAutostart = true;
+        else if (a == L"--exit") cliExit = true;
+        else if (a == L"--logfile" && i + 1 < argc) logFileArg = argv[++i];
+    }
+    if (argc > 0) LocalFree(argv);
+
+    // Single instance: forward commands to the running host.
+    g_mutex = CreateMutexW(nullptr, FALSE, kMutexName);
+    if (g_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND hwnd = FindWindowW(kClassName, nullptr);
+        if (hwnd) {
+            if (cliExit) SendMessageW(hwnd, WM_APP_CMD, CMD_EXIT, 0);
+            for (const auto& c : cmds) SendMessageW(hwnd, WM_APP_CMD, (WPARAM)c.first, (LPARAM)c.second);
+            if (cliLog) SendMessageW(hwnd, WM_APP_CMD, CMD_LOG, 1);
+            if (cliNoLog) SendMessageW(hwnd, WM_APP_CMD, CMD_LOG, 0);
+            if (cliAutostart) SetAutostart(true);
+            if (cliNoAutostart) SetAutostart(false);
+        } else if (cliAutostart) {
+            SetAutostart(true);
+        } else if (cliNoAutostart) {
+            SetAutostart(false);
+        }
+        return 0;
+    }
+
+    // Log file path.
+    {
+        wchar_t base[MAX_PATH] = {};
+        if (!logFileArg.empty()) {
+            g_logPath = logFileArg;
+        } else {
+            DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+            std::wstring dir = (n > 0 && n < MAX_PATH) ? base : L".";
+            dir += L"\\StartGlass";
+            CreateDirectoryW(dir.c_str(), nullptr);
+            g_logPath = dir + L"\\host.log";
+        }
+        if (g_logPath.size() < MAX_PATH) {
+            wchar_t dir[MAX_PATH] = {};
+            wcsncpy_s(dir, g_logPath.c_str(), _TRUNCATE);
+            wchar_t* p = wcsrchr(dir, L'\\');
+            if (p) { *p = 0; CreateDirectoryW(dir, nullptr); }
+        }
+    }
+
+    // Load + apply CLI to settings.
+    Settings s = LoadSettings();
+    for (const auto& c : cmds) {
+        switch (c.first) {
+        case CMD_TOGGLE: s.enabled = !s.enabled; break;
+        case CMD_ENABLE: s.enabled = true; break;
+        case CMD_DISABLE: s.enabled = false; break;
+        case CMD_MODE: s.mode = c.second; break;
+        case CMD_OPACITY: s.tintOpacity = c.second; break;
+        case CMD_COLOR: s.tintColor = (DWORD)c.second; break;
+        }
+    }
+    if (cliLog) s.log = true;
+    if (cliNoLog) s.log = false;
+    ClampSettings(s);
+    g_settings = s;
+    g_logOn = s.log;
+    SaveSettings(s);
+    if (cliAutostart) SetAutostart(true);
+    if (cliNoAutostart) SetAutostart(false);
+
+    if (cliExit) {
+        Log(L"no running instance to exit");
+        return 0;
+    }
+
+    g_icon = reinterpret_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON,
+                                               GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
+    if (!g_icon) g_icon = LoadIconW(nullptr, IDI_APPLICATION);
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hInst;
+    wc.lpszClassName = kClassName;
+    wc.hIcon = g_icon;
+    RegisterClassExW(&wc);
+    g_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, kClassName, L"StartGlass", WS_POPUP,
+                             0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
+    if (!g_hwnd) {
+        Log(L"CreateWindowEx failed %lu", GetLastError());
+        return 1;
+    }
+    g_wmTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    AddTrayIcon();
+    for (int i = 0; i < 20 && !g_trayAdded; ++i) {
+        Sleep(250);
+        AddTrayIcon();
+    }
+    if (!g_trayAdded) {
+        MessageBoxW(nullptr,
+                    L"StartGlass 无法在任务栏通知区域创建托盘图标。\n\n"
+                    L"请确认资源管理器（explorer.exe）正在运行；若使用了屏蔽托盘程序的安全软件，请放行后重试。",
+                    L"StartGlass", MB_ICONERROR | MB_OK | MB_SETFOREGROUND);
+        DestroyWindow(g_hwnd);
+        return 1;
+    }
+
+    HANDLE th = CreateThread(nullptr, 0, &WatcherProc, nullptr, 0, nullptr);
+    if (th) CloseHandle(th);
+
+    g_active = true;
+    PublishSettings();
+    Log(L"host started: enabled=%d mode=%d tint=%d color=%06lX log=%d",
+        (int)s.enabled, s.mode, s.tintOpacity, (unsigned long)s.tintColor, (int)s.log);
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return 0;
+}
