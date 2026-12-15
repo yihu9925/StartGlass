@@ -52,7 +52,7 @@ $lines = @(
     "cd /d `"$mod`"",
     "cl /nologo /c /std:c++17 /EHsc /MT /O2 /utf-8 /D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS /DWIN32 /D_WINDOWS /DUNICODE /D_UNICODE /I third_party\minhook /I `"%WindowsSdkDir%Include\%WindowsSDKVersion%um`" /I `"%WindowsSdkDir%Include\%WindowsSDKVersion%shared`" /I `"%WindowsSdkDir%Include\%WindowsSDKVersion%winrt`" /I `"%WindowsSdkDir%Include\%WindowsSDKVersion%cppwinrt`" /Fo`"$buildFwd`" startglass_mod.cpp third_party\minhook\buffer.c third_party\minhook\hook.c third_party\minhook\trampoline.c third_party\minhook\hde\hde64.c",
     "if errorlevel 1 exit /b 1",
-    "link /nologo /DLL /OUT:`"$build\StartGlassMod.dll`" /DEF:StartGlassMod.def `"$build\startglass_mod.obj`" `"$build\buffer.obj`" `"$build\hook.obj`" `"$build\trampoline.obj`" `"$build\hde64.obj`" windowsapp.lib user32.lib ole32.lib",
+    "link /nologo /DLL /OUT:`"$build\StartGlassMod.dll`" /DEF:StartGlassMod.def /BREPRO `"$build\startglass_mod.obj`" `"$build\buffer.obj`" `"$build\hook.obj`" `"$build\trampoline.obj`" `"$build\hde64.obj`" windowsapp.lib user32.lib ole32.lib",
     "exit /b %errorlevel%"
 )
 Set-Content -Path $bat -Value $lines -Encoding ASCII

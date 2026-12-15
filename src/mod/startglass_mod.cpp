@@ -26,6 +26,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
 
 namespace wf = winrt::Windows::Foundation;
 namespace wux = winrt::Windows::UI::Xaml;
@@ -233,14 +236,56 @@ static bool InstallRegistryHooks() {
 // Styling
 // ---------------------------------------------------------------------------
 
-static Settings g_uiSettings;   // UI thread only
+static thread_local Settings g_uiSettings;     // per XAML UI thread
+static thread_local bool g_uiStateInit = false;
+static thread_local bool g_menuOpen = false;   // per XAML UI thread
 static DWORD g_targetThreadId = 0;
+static void EnsureThreadUiState();
+
+enum class Role { StartMenu = 0, ShellExperience = 1, ShellHost = 2, Taskbar = 3 };
+static std::atomic<int> g_role{ (int)Role::StartMenu };
+
+static Role DetectRole() {
+    wchar_t path[MAX_PATH] = {};
+    if (!GetModuleFileNameW(nullptr, path, _countof(path))) return Role::StartMenu;
+    const wchar_t* base = wcsrchr(path, L'\\');
+    base = base ? base + 1 : path;
+    if (_wcsicmp(base, L"ShellExperienceHost.exe") == 0) return Role::ShellExperience;
+    if (_wcsicmp(base, L"ShellHost.exe") == 0) return Role::ShellHost;
+    if (_wcsicmp(base, L"explorer.exe") == 0) return Role::Taskbar;
+    return Role::StartMenu;
+}
+
+static const wchar_t* RoleName(Role r) {
+    switch (r) {
+    case Role::ShellExperience: return L"ShellExperienceHost";
+    case Role::ShellHost: return L"ShellHost";
+    case Role::Taskbar: return L"explorer";
+    default: return L"StartMenu";
+    }
+}
 
 static int TargetKind(const std::wstring& name) {
-    if (name == L"AcrylicBorder" || name == L"AppBorder" || name == L"AccentAppBorder" || name == L"BorderElement")
+    Role role = (Role)g_role.load(std::memory_order_relaxed);
+    if (role == Role::StartMenu) {
+        if (name == L"AcrylicBorder" || name == L"AppBorder" || name == L"AccentAppBorder" || name == L"BorderElement")
+            return 1;
+        if (name == L"AcrylicOverlay" || name == L"LayerBorder" || name == L"AccentLayerBorder")
+            return 2;
+        return 0;
+    }
+    // Notification center, calendar, control center, media flyout, toasts and
+    // the taskbar overflow flyout.
+    if (name == L"NotificationCenterGrid" || name == L"CalendarCenterGrid" ||
+        name == L"ControlCenterRegion" || name == L"MediaTransportControlsRegion" ||
+        name == L"ToastBackgroundBorder" || name == L"ToastBackgroundBorder2" ||
+        name == L"OverflowFlyoutBackgroundBorder")
         return 1;
-    if (name == L"AcrylicOverlay" || name == L"LayerBorder" || name == L"AccentLayerBorder")
-        return 2;
+    if (name == L"CalendarHeaderMinimizedOverlay" || name == L"FocusGrid" ||
+        name == L"MediaTransportControlsRoot" || name == L"PageContent" ||
+        name == L"FullScreenPageRoot" || name == L"PageHeader" ||
+        name == L"FlexibleNormalToastView" || name == L"OverflowRootGrid")
+        return 3;
     return 0;
 }
 
@@ -253,8 +298,28 @@ static winrt::Windows::UI::Color MakeColor(DWORD rgb) {
     return c;
 }
 
+static wuim::Brush GetBackground(wux::FrameworkElement const& fe) {
+    try {
+        if (auto b = fe.try_as<wux::Controls::Border>()) return b.Background();
+        if (auto p = fe.try_as<wux::Controls::Panel>()) return p.Background();
+        if (auto cp = fe.try_as<wux::Controls::ContentPresenter>()) return cp.Background();
+    } catch (...) {}
+    return nullptr;
+}
+
+static void SetBackground(wux::FrameworkElement const& fe, wuim::Brush const& brush) {
+    if (auto b = fe.try_as<wux::Controls::Border>()) b.Background(brush);
+    else if (auto p = fe.try_as<wux::Controls::Panel>()) p.Background(brush);
+    else if (auto cp = fe.try_as<wux::Controls::ContentPresenter>()) cp.Background(brush);
+}
+
+static bool CanHaveBackground(wux::FrameworkElement const& fe) {
+    return fe.try_as<wux::Controls::Border>() || fe.try_as<wux::Controls::Panel>() ||
+           fe.try_as<wux::Controls::ContentPresenter>();
+}
+
 struct StyleRecord {
-    winrt::weak_ref<wux::Controls::Border> element;
+    winrt::weak_ref<wux::FrameworkElement> element;
     const void* key = nullptr;
     wuim::Brush origBackground{ nullptr };
     wuim::AcrylicBrush workBrush{ nullptr };   // brush object currently carrying our tint
@@ -270,8 +335,30 @@ struct StyleRecord {
     double appliedOpacity = 0.0;
 };
 
-static std::vector<StyleRecord> g_styles;   // UI thread only
-static bool g_menuOpen = false;             // UI thread only
+static thread_local std::vector<StyleRecord> g_styles;   // per XAML UI thread
+
+// Acrylic brushes may be shared by several elements (theme resources). Record the
+// original tint of each brush object once, before we ever mutate it, so that a
+// shared brush is restored with one consistent set of values.
+struct BrushOrig {
+    winrt::Windows::UI::Color tint{};
+    double tintOpacity = 0.0;
+    winrt::Windows::Foundation::IReference<double> lum{ nullptr };
+};
+static std::mutex g_brushOrigMutex;
+static std::unordered_map<const void*, BrushOrig> g_brushOrigs;
+
+static BrushOrig RecordBrushOrig(const void* abi, wuim::AcrylicBrush const& b) {
+    std::lock_guard<std::mutex> lk(g_brushOrigMutex);
+    auto it = g_brushOrigs.find(abi);
+    if (it != g_brushOrigs.end()) return it->second;
+    BrushOrig o;
+    o.tint = b.TintColor();
+    o.tintOpacity = b.TintOpacity();
+    o.lum = b.TintLuminosityOpacity();
+    g_brushOrigs.emplace(abi, o);
+    return o;
+}
 
 static void LogBrushInfo(const wchar_t* name, wuim::Brush const& b) {
     if (!b) { Log(L"capture %ls brush=null", name); return; }
@@ -298,20 +385,18 @@ static void LogBrushInfo(const wchar_t* name, wuim::Brush const& b) {
     }
 }
 
-static void CaptureRecord(StyleRecord& rec, wux::Controls::Border const& border) {
-    rec.origBackground = border.Background();
-    rec.origVisibility = border.Visibility();
+static void CaptureRecord(StyleRecord& rec, wux::FrameworkElement const& fe) {
+    rec.origBackground = GetBackground(fe);
+    rec.origVisibility = fe.as<wux::UIElement>().Visibility();
     if (auto acrylic = rec.origBackground.try_as<wuim::AcrylicBrush>()) {
         rec.origIsAcrylic = true;
-        rec.origTint = acrylic.TintColor();
-        rec.origTintOpacity = acrylic.TintOpacity();
-        auto lum = acrylic.TintLuminosityOpacity();
-        rec.origLum = lum;
-        Log(L"capture lum=%ls value=%.2f fallback=%08X", lum ? L"set" : L"null",
-            lum ? lum.Value() : -1.0, 0u);
+        BrushOrig o = RecordBrushOrig(winrt::get_abi(acrylic), acrylic);
+        rec.origTint = o.tint;
+        rec.origTintOpacity = o.tintOpacity;
+        rec.origLum = o.lum;
     }
     rec.captured = true;
-    std::wstring nm(border.Name().c_str());
+    std::wstring nm(fe.Name().c_str());
     Log(L"capture %ls visibility=%d", nm.c_str(), (int)rec.origVisibility);
     LogBrushInfo(nm.c_str(), rec.origBackground);
 }
@@ -325,11 +410,11 @@ static bool SameObject(winrt::Windows::Foundation::IUnknown const& a,
 }
 
 static void ApplyRecord(StyleRecord& rec, const Settings& s, bool want) {
-    auto border = rec.element.get();
-    if (!border) return;
+    auto fe = rec.element.get();
+    if (!fe) return;
     try {
         if (rec.kind == 1) {
-            auto bg = border.Background();
+            auto bg = GetBackground(fe);
             wuim::AcrylicBrush cur = bg ? bg.try_as<wuim::AcrylicBrush>() : nullptr;
             if (!want) {
                 rec.applied = false;
@@ -340,10 +425,10 @@ static void ApplyRecord(StyleRecord& rec, const Settings& s, bool want) {
                         orig.TintLuminosityOpacity(rec.origLum);
                     }
                 }
-                border.Background(rec.origBackground);
+                SetBackground(fe, rec.origBackground);
                 rec.workBrush = nullptr;
             } else if (s.mode == 0) {
-                border.Background(nullptr);
+                SetBackground(fe, nullptr);
             } else {
                 if (!rec.workBrush) {
                     if (rec.origBackground) {
@@ -358,7 +443,7 @@ static void ApplyRecord(StyleRecord& rec, const Settings& s, bool want) {
                     brush.TintLuminosityOpacity(
                         winrt::box_value(s.tintOpacity / 100.0)
                             .try_as<winrt::Windows::Foundation::IReference<double>>());
-                    border.Background(brush);
+                    SetBackground(fe, brush);
                     rec.workBrush = brush;
                     rec.applied = true;
                     rec.appliedTint = s.tintColor;
@@ -367,7 +452,7 @@ static void ApplyRecord(StyleRecord& rec, const Settings& s, bool want) {
                     // A freshly created AcrylicBrush assigned live does not pick up a
                     // backdrop visual, so retint the app's own brush in place.
                     if (!SameObject(cur, rec.workBrush)) {
-                        border.Background(rec.workBrush);
+                        SetBackground(fe, rec.workBrush);
                     }
                     double wantOp = s.tintOpacity / 100.0;
                     if (!rec.applied || rec.appliedTint != s.tintColor ||
@@ -388,21 +473,22 @@ static void ApplyRecord(StyleRecord& rec, const Settings& s, bool want) {
             // place, so its tint/opacity may already be ours.
             if (want && cur && !SameObject(cur, rec.workBrush) &&
                 (!rec.origIsAcrylic || !SameObject(cur, rec.origBackground))) {
+                const void* cabi = winrt::get_abi(cur);
+                BrushOrig o = RecordBrushOrig(cabi, cur);
                 rec.origBackground = cur;
                 rec.origIsAcrylic = true;
-                rec.origTint = cur.TintColor();
-                rec.origTintOpacity = cur.TintOpacity();
-                rec.origLum = cur.TintLuminosityOpacity();
+                rec.origTint = o.tint;
+                rec.origTintOpacity = o.tintOpacity;
+                rec.origLum = o.lum;
                 rec.workBrush = cur;
                 rec.applied = false;
-                std::wstring nm(border.Name().c_str());
-                auto c = cur.TintColor();
+                std::wstring nm(fe.Name().c_str());
                 Log(L"re-captured %ls tint=%02X%02X%02X opacity=%.2f",
                     nm.c_str(),
-                    (unsigned)c.R, (unsigned)c.G, (unsigned)c.B, (double)cur.TintOpacity());
+                    (unsigned)o.tint.R, (unsigned)o.tint.G, (unsigned)o.tint.B, o.tintOpacity);
                 if (s.mode == 1) {
                     double wantOp = s.tintOpacity / 100.0;
-                    border.Background(cur);
+                    SetBackground(fe, cur);
                     cur.TintColor(MakeColor(s.tintColor));
                     cur.TintOpacity(wantOp);
                     cur.TintLuminosityOpacity(
@@ -413,8 +499,11 @@ static void ApplyRecord(StyleRecord& rec, const Settings& s, bool want) {
                     rec.appliedOpacity = wantOp;
                 }
             }
+        } else if (rec.kind == 2) {
+            fe.as<wux::UIElement>().Visibility(want ? wux::Visibility::Collapsed : rec.origVisibility);
         } else {
-            border.Visibility(want ? wux::Visibility::Collapsed : rec.origVisibility);
+            // kind 3: make transparent while enabled, restore otherwise
+            SetBackground(fe, want ? nullptr : rec.origBackground);
         }
     } catch (winrt::hresult_error const& ex) {
         Log(L"apply error %08X %ls", (unsigned)ex.code(), ex.message().c_str());
@@ -432,31 +521,31 @@ static void ApplyAll(const Settings& s) {
     for (auto& rec : g_styles) {
         if (!rec.captured) {
             if (!g_menuOpen) continue;
-            auto border = rec.element.get();
-            if (!border) continue;
-            CaptureRecord(rec, border);
+            auto fe = rec.element.get();
+            if (!fe) continue;
+            CaptureRecord(rec, fe);
         }
         ApplyRecord(rec, s, want);
     }
 }
 
-static void OnBorderSeen(wux::Controls::Border const& border, int kind) {
-    const void* key = reinterpret_cast<const void*>(winrt::get_abi(border));
+static void OnElementSeen(wux::FrameworkElement const& fe, int kind) {
+    const void* key = reinterpret_cast<const void*>(winrt::get_abi(fe));
     for (const auto& rec : g_styles) {
         if (rec.key == key) return;   // already tracked
     }
-    if (!border.try_as<::IWeakReferenceSource>()) {
+    if (!fe.try_as<::IWeakReferenceSource>()) {
         Log(L"element does not support weak references");
         return;
     }
     StyleRecord rec;
     rec.key = key;
     rec.kind = kind;
-    rec.element = winrt::make_weak(border);
+    rec.element = winrt::make_weak(fe);
     g_styles.push_back(std::move(rec));
     if (g_menuOpen) {
         StyleRecord& last = g_styles.back();
-        CaptureRecord(last, border);
+        CaptureRecord(last, fe);
         ApplyRecord(last, g_uiSettings, WantStyle(g_uiSettings));
     }
 }
@@ -527,7 +616,7 @@ private:
 
     HRESULT STDMETHODCALLTYPE OnVisualTreeChange(ParentChildRelation relation, VisualElement element, VisualMutationType mutationType) noexcept override {
         try {
-            if (GetCurrentThreadId() != g_targetThreadId) return S_OK;
+            EnsureThreadUiState();
             if (mutationType == Add && element.Handle) {
                 auto insp = FromHandle(element.Handle);
                 if (insp) {
@@ -536,11 +625,13 @@ private:
                         std::wstring name(fe.Name().c_str());
                         int kind = TargetKind(name);
                         if (kind) {
-                            auto border = fe.try_as<wux::Controls::Border>();
-                            if (border) OnBorderSeen(border, kind);
-                        }
-                        if (kind && g_uiSettings.log) {
-                            Log(L"element type=%ls name=%ls", element.Type ? element.Type : L"", name.c_str());
+                            if (kind == 2 || CanHaveBackground(fe)) {
+                                OnElementSeen(fe, kind);
+                            }
+                            if (g_uiSettings.log) {
+                                Log(L"element type=%ls name=%ls kind=%d",
+                                    element.Type ? element.Type : L"", name.c_str(), kind);
+                            }
                         }
                     }
                 }
@@ -758,13 +849,14 @@ static bool RunOnWindowThreadSend(HWND hwnd, void (*proc)(void*), void* param) {
 static std::atomic<bool> g_tapReady{ false };
 static std::atomic<bool> g_tapInProgress{ false };
 
-static HWND FindCoreWindow();
+static HWND FindTargetWindow();
 
 // The Start/Search window itself stays "visible" even while the menu is
 // closed, so detect the open state from the foreground window instead: while
 // the Start menu is up, a Windows.UI.Core.CoreWindow owned by SearchHost.exe
 // (or by this process) holds the foreground.
-static bool IsStartMenuOpen() {
+static bool IsUiOpen() {
+    if ((Role)g_role.load(std::memory_order_relaxed) != Role::StartMenu) return true;
     HWND fg = GetForegroundWindow();
     thread_local HWND cachedFg = nullptr;
     thread_local bool cachedResult = false;
@@ -802,13 +894,54 @@ static bool IsStartMenuOpen() {
     return isShell;
 }
 
+// ---------------------------------------------------------------------------
+// Per-UI-thread dispatch. ShellExperienceHost hosts the notification center on
+// a different XAML thread than its CoreWindow thread, so every thread that
+// delivers watcher callbacks is tracked together with its DispatcherQueue.
+// ---------------------------------------------------------------------------
+
+struct UiQueueEntry {
+    DWORD tid = 0;
+    wus::DispatcherQueue queue{ nullptr };
+};
+
+static std::mutex g_uiQueuesMutex;
+static std::vector<std::shared_ptr<UiQueueEntry>> g_uiQueues;
+
+static void RegisterUiThread() {
+    DWORD tid = GetCurrentThreadId();
+    wus::DispatcherQueue dq{ nullptr };
+    try { dq = wus::DispatcherQueue::GetForCurrentThread(); } catch (...) {}
+    if (!dq) {
+        Log(L"no DispatcherQueue on thread %lu", tid);
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_uiQueuesMutex);
+    for (const auto& e : g_uiQueues) {
+        if (e->tid == tid) return;
+    }
+    auto e = std::make_shared<UiQueueEntry>();
+    e->tid = tid;
+    e->queue = dq;
+    g_uiQueues.push_back(e);
+    Log(L"registered ui thread %lu", tid);
+}
+
+static void EnsureThreadUiState() {
+    if (g_uiStateInit) return;
+    g_uiStateInit = true;
+    g_uiSettings = LoadSettings();
+    g_menuOpen = IsUiOpen();
+    RegisterUiThread();
+}
+
 static void UiInit(void*) {
     if (g_tapReady.load()) return;
     if (g_tapInProgress.exchange(true)) return;
     if (g_targetThreadId == 0) g_targetThreadId = GetCurrentThreadId();
-    g_uiSettings = LoadSettings();
-    g_menuOpen = IsStartMenuOpen();
-    Log(L"UiInit thread=%lu target=%lu", GetCurrentThreadId(), g_targetThreadId);
+    EnsureThreadUiState();
+    Log(L"UiInit thread=%lu target=%lu role=%ls", GetCurrentThreadId(), g_targetThreadId,
+        RoleName((Role)g_role.load(std::memory_order_relaxed)));
     HRESULT hr = InitXamlTap();
     g_tapReady = SUCCEEDED(hr);
     g_tapInProgress = false;
@@ -816,12 +949,13 @@ static void UiInit(void*) {
 }
 
 static void UiApplySettings(void*) {
+    EnsureThreadUiState();
     Settings s = LoadSettings();
     g_uiSettings = s;
-    g_menuOpen = IsStartMenuOpen();
-    static Settings lastLogged{};
-    static int lastOpenLogged = -1;
-    static bool loggedOnce = false;
+    g_menuOpen = IsUiOpen();
+    static thread_local Settings lastLogged{};
+    static thread_local int lastOpenLogged = -1;
+    static thread_local bool loggedOnce = false;
     if (!loggedOnce || lastOpenLogged != (int)g_menuOpen || lastLogged.enabled != s.enabled ||
         lastLogged.active != s.active || lastLogged.mode != s.mode ||
         lastLogged.tintOpacity != s.tintOpacity || lastLogged.tintColor != s.tintColor) {
@@ -835,20 +969,50 @@ static void UiApplySettings(void*) {
     ApplyAll(s);
 }
 
-static HWND FindCoreWindow() {
-    struct Ctx { HWND found; } ctx{ nullptr };
+static void BroadcastUiApply() {
+    std::vector<std::shared_ptr<UiQueueEntry>> queues;
+    {
+        std::lock_guard<std::mutex> lock(g_uiQueuesMutex);
+        queues = g_uiQueues;
+    }
+    for (const auto& e : queues) {
+        if (e->tid == GetCurrentThreadId()) {
+            try { UiApplySettings(nullptr); } catch (...) {}
+            continue;
+        }
+        try {
+            e->queue.TryEnqueue([]() {
+                try { UiApplySettings(nullptr); } catch (...) {}
+            });
+        } catch (...) {}
+    }
+}
+
+static HWND FindOwnWindow(const wchar_t* wantClass) {
+    struct Ctx { const wchar_t* want; HWND found; } ctx{ wantClass, nullptr };
     EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<Ctx*>(lp);
         DWORD pid = 0;
         GetWindowThreadProcessId(h, &pid);
         if (pid != GetCurrentProcessId()) return TRUE;
         wchar_t cls[128] = {};
-        if (GetClassNameW(h, cls, _countof(cls)) && wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0) {
-            reinterpret_cast<Ctx*>(lp)->found = h;
+        if (GetClassNameW(h, cls, _countof(cls)) && wcscmp(cls, c->want) == 0) {
+            c->found = h;
             return FALSE;
         }
         return TRUE;
     }, reinterpret_cast<LPARAM>(&ctx));
     return ctx.found;
+}
+
+static HWND FindTargetWindow() {
+    Role role = (Role)g_role.load(std::memory_order_relaxed);
+    if (role == Role::Taskbar) {
+        HWND h = FindOwnWindow(L"TopLevelWindowForOverflowXamlIsland");
+        if (h) return h;
+        return FindOwnWindow(L"XamlExplorerHostIslandWindow");
+    }
+    return FindOwnWindow(L"Windows.UI.Core.CoreWindow");
 }
 
 // ---------------------------------------------------------------------------
@@ -861,8 +1025,10 @@ static DWORD WINAPI ModThread(LPVOID) {
     Settings initial = LoadSettings();
     g_logOn = initial.log;
     InitLogPath();
-    Log(L"mod loaded pid=%lu settings enabled=%d active=%d mode=%d tint=%d color=%06lX log=%d",
-        GetCurrentProcessId(), (int)initial.enabled, (int)initial.active, initial.mode,
+    Role role = DetectRole();
+    g_role.store((int)role);
+    Log(L"mod loaded role=%ls pid=%lu settings enabled=%d active=%d mode=%d tint=%d color=%06lX log=%d",
+        RoleName(role), GetCurrentProcessId(), (int)initial.enabled, (int)initial.active, initial.mode,
         initial.tintOpacity, (unsigned long)initial.tintColor, (int)initial.log);
 
     wchar_t mname[64];
@@ -883,23 +1049,23 @@ static DWORD WINAPI ModThread(LPVOID) {
 
     while (g_running.load()) {
         ULONGLONG now = GetTickCount64();
-        HWND core = FindCoreWindow();
-        if (core && firstSeenTick == 0) {
+        HWND targetWin = FindTargetWindow();
+        if (targetWin && firstSeenTick == 0) {
             firstSeenTick = now;
-            Log(L"core window %p seen", core);
+            Log(L"target window %p seen", targetWin);
         }
 
-        if (!g_tapReady.load() && !g_tapInProgress.load() && core &&
+        if (!g_tapReady.load() && !g_tapInProgress.load() && targetWin &&
             now - firstSeenTick >= 1000 && (lastInitAttempt == 0 || now - lastInitAttempt >= 2000)) {
             lastInitAttempt = now;
-            RunOnWindowThreadSend(core, &UiInit, nullptr);
+            RunOnWindowThreadSend(targetWin, &UiInit, nullptr);
         }
 
-        bool open = IsStartMenuOpen();
+        bool open = IsUiOpen();
         if (open != lastOpen) {
             lastOpen = open;
-            Log(L"start menu open=%d", (int)open);
-            if (core) RunOnWindowThreadSend(core, &UiApplySettings, nullptr);
+            Log(L"ui open=%d", (int)open);
+            BroadcastUiApply();
         }
 
         if (lastSettingsTick == 0 || now - lastSettingsTick >= 250) {
@@ -910,15 +1076,11 @@ static DWORD WINAPI ModThread(LPVOID) {
                            s.tintOpacity != last.tintOpacity || s.tintColor != last.tintColor;
             if (changed) {
                 last = s;
-                if (core) {
-                    RunOnWindowThreadSend(core, &UiApplySettings, nullptr);
-                } else {
-                    g_uiSettings = s;   // no window yet; will be read again on UiInit
-                }
-            } else if (open && core && g_tapReady.load()) {
+                BroadcastUiApply();
+            } else if (open && g_tapReady.load()) {
                 // While the menu is open the system may swap the background
                 // brush in again (theme switch); re-check so the style sticks.
-                RunOnWindowThreadSend(core, &UiApplySettings, nullptr);
+                BroadcastUiApply();
             }
         }
 

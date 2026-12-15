@@ -1,6 +1,7 @@
 // StartGlass - Windows 11 Start menu transparency tray host.
 // The embedded StartGlassMod DLL is injected into SearchHost.exe /
-// StartMenuExperienceHost.exe and styled via XAML diagnostics.
+// StartMenuExperienceHost.exe / ShellExperienceHost.exe / ShellHost.exe /
+// explorer.exe (the shell instance) and styled via XAML diagnostics.
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -8,6 +9,7 @@
 #include <shlobj.h>
 #include <tlhelp32.h>
 #include <appmodel.h>
+#include <winternl.h>
 #include <string>
 #include <vector>
 #include <map>
@@ -349,19 +351,84 @@ static bool InjectDll(HANDLE hProc, const std::wstring& dllPath) {
     DWORD exitCode = 0;
     GetExitCodeThread(th, &exitCode);
     CloseHandle(th);
-    VirtualFreeEx(hProc, mem, 0, MEM_RELEASE);
+    if (wait == WAIT_OBJECT_0) {
+        VirtualFreeEx(hProc, mem, 0, MEM_RELEASE);
+    } else {
+        // The remote thread is still inside LoadLibraryW and may run later if
+        // the target process is resumed (UWP apps are suspended while idle).
+        // Freeing the argument buffer here would crash the target when that
+        // happens, so deliberately leak it.
+        Log(L"remote LoadLibrary timed out; keeping path buffer alive");
+    }
     bool ok = (wait == WAIT_OBJECT_0) && exitCode != 0;
     if (!ok) Log(L"remote LoadLibrary failed wait=%lu exit=%lu", wait, exitCode);
     return ok;
 }
 
+// A UWP process parked by the app lifecycle has every thread waiting with
+// WaitReason=Suspended. Injection cannot succeed there (new threads do not
+// run either) and leaves a stuck LoadLibrary thread behind, so skip it until
+// it becomes active again (for example when the user opens notification center).
+static bool IsProcessSuspended(DWORD pid) {
+    if (sizeof(void*) != 8) return false;
+    using NtQuerySystemInformationFn =
+        NTSTATUS(NTAPI*)(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PULONG);
+    static NtQuerySystemInformationFn query = reinterpret_cast<NtQuerySystemInformationFn>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
+                                              "NtQuerySystemInformation")));
+    if (!query) return false;
+    static std::vector<BYTE> buffer;
+    if (buffer.empty()) buffer.resize(1 << 20);
+    for (;;) {
+        ULONG needed = 0;
+        NTSTATUS st = query(SystemProcessInformation, buffer.data(),
+                            static_cast<ULONG>(buffer.size()), &needed);
+        if (st == 0) break;
+        if (st == static_cast<NTSTATUS>(0xC0000004L) && needed > buffer.size()) {
+            buffer.resize(needed + 64 * 1024);
+            continue;
+        }
+        return false;
+    }
+    const BYTE* p = buffer.data();
+    for (;;) {
+        ULONG next = *reinterpret_cast<const ULONG*>(p);
+        ULONG threadCount = *reinterpret_cast<const ULONG*>(p + 4);
+        ULONG_PTR processId = *reinterpret_cast<const ULONG_PTR*>(p + 0x50);
+        if (static_cast<DWORD>(processId) == pid) {
+            ULONG suspended = 0;
+            for (ULONG i = 0; i < threadCount; ++i) {
+                const BYTE* t = p + 0x100 + static_cast<size_t>(i) * 0x48;
+                ULONG state = *reinterpret_cast<const ULONG*>(t + 0x3C);
+                ULONG reason = *reinterpret_cast<const ULONG*>(t + 0x40);
+                if (state == 5 && reason == 5) ++suspended;  // Waiting / Suspended
+            }
+            return threadCount > 0 && suspended == threadCount;
+        }
+        if (next == 0) break;
+        p += next;
+    }
+    return false;
+}
+
 // ---------------------------------------------------------------------------
-// Watcher thread: inject into (new) SearchHost / StartMenuExperienceHost
+// Watcher thread: inject into the shell XAML processes
 // ---------------------------------------------------------------------------
+
+static DWORD FindShellExplorerPid() {
+    // EnumWindows does not always list the taskbar window (for example when the
+    // caller's desktop differs from the shell desktop), while FindWindow finds it.
+    HWND h = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (!h) return 0;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    return pid;
+}
 
 static DWORD WINAPI WatcherProc(LPVOID) {
     std::map<DWORD, ULONGLONG> injected;     // pid -> creation time
     std::map<DWORD, ULONGLONG> nextTry;      // pid -> tick of next attempt after failure
+    std::set<DWORD> loggedSuspended;
 
     for (;;) {
         if (!g_running.load()) break;
@@ -372,9 +439,17 @@ static DWORD WINAPI WatcherProc(LPVOID) {
             PROCESSENTRY32W pe{};
             pe.dwSize = sizeof(pe);
             std::vector<std::pair<DWORD, std::wstring>> targets;
+            DWORD shellExplorerPid = FindShellExplorerPid();
             for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
-                if (_wcsicmp(pe.szExeFile, L"SearchHost.exe") == 0 ||
-                    _wcsicmp(pe.szExeFile, L"StartMenuExperienceHost.exe") == 0) {
+                bool isTarget = _wcsicmp(pe.szExeFile, L"SearchHost.exe") == 0 ||
+                                _wcsicmp(pe.szExeFile, L"StartMenuExperienceHost.exe") == 0 ||
+                                _wcsicmp(pe.szExeFile, L"ShellExperienceHost.exe") == 0 ||
+                                _wcsicmp(pe.szExeFile, L"ShellHost.exe") == 0;
+                if (_wcsicmp(pe.szExeFile, L"explorer.exe") == 0 &&
+                    shellExplorerPid != 0 && pe.th32ProcessID == shellExplorerPid) {
+                    isTarget = true;
+                }
+                if (isTarget) {
                     targets.emplace_back(pe.th32ProcessID, pe.szExeFile);
                 }
             }
@@ -410,6 +485,15 @@ static DWORD WINAPI WatcherProc(LPVOID) {
                 if (injected.count(pid)) continue;
                 auto nt = nextTry.find(pid);
                 if (nt != nextTry.end() && GetTickCount64() < nt->second) continue;
+                if (IsProcessSuspended(pid)) {
+                    if (loggedSuspended.insert(pid).second) {
+                        Log(L"%ls pid=%lu is suspended; waiting for it to become active",
+                            t.second.c_str(), pid);
+                    }
+                    nextTry[pid] = GetTickCount64() + 500;
+                    continue;
+                }
+                loggedSuspended.erase(pid);
 
                 HANDLE h = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_VM_OPERATION | PROCESS_VM_WRITE |
                                        PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION |
