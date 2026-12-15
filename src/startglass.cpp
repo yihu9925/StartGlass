@@ -34,7 +34,7 @@ enum CmdId { CMD_TOGGLE = 1, CMD_ENABLE, CMD_DISABLE, CMD_MODE, CMD_OPACITY, CMD
 struct Settings {
     bool enabled = true;
     int mode = 0;              // 0 = clear, 1 = acrylic
-    int tintOpacity = 30;      // 0..100
+    int tintOpacity = 5;       // 0..100
     DWORD tintColor = 0x202020;
     bool log = false;
 };
@@ -124,7 +124,7 @@ static Settings LoadSettings() {
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kRegKey, 0, KEY_READ, &k) == ERROR_SUCCESS) {
         s.enabled = RegReadDword(k, L"Enabled", 1) != 0;
         s.mode = (int)RegReadDword(k, L"Mode", 0);
-        s.tintOpacity = (int)RegReadDword(k, L"TintOpacity", 30);
+        s.tintOpacity = (int)RegReadDword(k, L"TintOpacity", 5);
         s.tintColor = RegReadDword(k, L"TintColor", 0x202020);
         s.log = RegReadDword(k, L"Log", 0) != 0;
         RegCloseKey(k);
@@ -696,7 +696,7 @@ static void ShowTrayMenu() {
     AppendMenuW(menu, MF_STRING | (s.mode == 0 ? MF_CHECKED : 0), IDM_MODE_CLEAR, L"完全透明");
     AppendMenuW(menu, MF_STRING | (s.mode == 1 ? MF_CHECKED : 0), IDM_MODE_ACRYLIC, L"亚克力模糊");
     HMENU sub = CreatePopupMenu();
-    const int levels[] = { 10, 20, 30, 40, 50, 60, 70, 80 };
+    const int levels[] = { 5, 10, 20, 30, 40, 50, 60, 70, 80 };
     for (int lv : levels) {
         wchar_t label[32];
         _snwprintf_s(label, _countof(label), _TRUNCATE, L"%d%%", lv);

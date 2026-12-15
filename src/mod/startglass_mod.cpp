@@ -93,7 +93,7 @@ struct Settings {
     bool active = false;
     bool log = false;
     int mode = 0;            // 0 = clear (fully transparent), 1 = acrylic
-    int tintOpacity = 40;    // 0..100
+    int tintOpacity = 5;     // 0..100
     DWORD tintColor = 0x202020;
 };
 
@@ -149,7 +149,7 @@ static Settings LoadSettings() {
             s.enabled = RegReadDword(k, L"Enabled", 1) != 0;
             s.active = RegReadDword(k, L"Active", 0) != 0;
             s.mode = (int)RegReadDword(k, L"Mode", 0);
-            s.tintOpacity = (int)RegReadDword(k, L"TintOpacity", 40);
+            s.tintOpacity = (int)RegReadDword(k, L"TintOpacity", 5);
             s.tintColor = RegReadDword(k, L"TintColor", 0x202020);
             s.log = RegReadDword(k, L"Log", 0) != 0;
             RegCloseKey(k);
