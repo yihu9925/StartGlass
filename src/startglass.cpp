@@ -8,6 +8,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <commctrl.h>
+#include <commdlg.h>
 #include <tlhelp32.h>
 #include <appmodel.h>
 #include <winternl.h>
@@ -35,7 +36,8 @@ static const UINT WM_DESK_TOGGLE = WM_APP + 3;
 enum CmdId {
     CMD_TOGGLE = 1, CMD_ENABLE, CMD_DISABLE, CMD_MODE, CMD_OPACITY, CMD_COLOR,
     CMD_LOG, CMD_EXIT, CMD_AUTOSTART,
-    CMD_TOGGLE_ICONS, CMD_HIDE_ICONS, CMD_SHOW_ICONS
+    CMD_TOGGLE_ICONS, CMD_HIDE_ICONS, CMD_SHOW_ICONS,
+    CMD_CORNER, CMD_BORDER, CMD_SHADOW, CMD_SEARCH, CMD_THEME, CMD_SHOW_SETTINGS
 };
 
 struct Settings {
@@ -44,6 +46,10 @@ struct Settings {
     int tintOpacity = 5;       // 0..100
     DWORD tintColor = 0x202020;
     bool log = false;
+    int cornerRadius = 8;      // 0..32 DIP
+    int borderWidth = 0;       // 0..6 DIP
+    bool shadow = false;
+    int searchTransparency = 0; // 0..100, 0 = untouched, 100 = fully transparent
 };
 
 struct ConfigFile {
@@ -57,8 +63,13 @@ struct ConfigFile {
     DWORD tintOpacity;
     DWORD tintColor;
     DWORD log;
+    DWORD cornerRadius;
+    DWORD borderWidth;
+    DWORD shadow;
+    DWORD searchTransparency;
 };
 static const DWORD kCfgMagic = 0x31434753;   // "SGC1"
+static const DWORD kCfgVersion = 2;
 
 static HINSTANCE g_hInst = nullptr;
 static HWND g_hwnd = nullptr;
@@ -123,6 +134,12 @@ static void ClampSettings(Settings& s) {
     if (s.tintOpacity > 100) s.tintOpacity = 100;
     if (s.mode < 0 || s.mode > 1) s.mode = 0;
     s.tintColor &= 0xFFFFFF;
+    if (s.cornerRadius < 0) s.cornerRadius = 0;
+    if (s.cornerRadius > 32) s.cornerRadius = 32;
+    if (s.borderWidth < 0) s.borderWidth = 0;
+    if (s.borderWidth > 6) s.borderWidth = 6;
+    if (s.searchTransparency < 0) s.searchTransparency = 0;
+    if (s.searchTransparency > 100) s.searchTransparency = 100;
 }
 
 static Settings LoadSettings() {
@@ -134,6 +151,10 @@ static Settings LoadSettings() {
         s.tintOpacity = (int)RegReadDword(k, L"TintOpacity", 5);
         s.tintColor = RegReadDword(k, L"TintColor", 0x202020);
         s.log = RegReadDword(k, L"Log", 0) != 0;
+        s.cornerRadius = (int)RegReadDword(k, L"CornerRadius", 8);
+        s.borderWidth = (int)RegReadDword(k, L"BorderWidth", 0);
+        s.shadow = RegReadDword(k, L"Shadow", 0) != 0;
+        s.searchTransparency = (int)RegReadDword(k, L"SearchTransparency", 0);
         RegCloseKey(k);
     }
     ClampSettings(s);
@@ -152,6 +173,10 @@ static void SaveSettings(const Settings& s) {
     set(L"TintOpacity", (DWORD)s.tintOpacity);
     set(L"TintColor", s.tintColor);
     set(L"Log", s.log ? 1 : 0);
+    set(L"CornerRadius", (DWORD)s.cornerRadius);
+    set(L"BorderWidth", (DWORD)s.borderWidth);
+    set(L"Shadow", s.shadow ? 1 : 0);
+    set(L"SearchTransparency", (DWORD)s.searchTransparency);
     RegCloseKey(k);
 }
 
@@ -197,7 +222,7 @@ static bool WriteConfigTo(const std::wstring& dir) {
     ConfigFile c{};
     EnterCriticalSection(&g_lock);
     c.magic = kCfgMagic;
-    c.version = 1;
+    c.version = kCfgVersion;
     c.size = sizeof(c);
     c.seq = ++g_seq;
     c.enabled = g_settings.enabled ? 1 : 0;
@@ -206,6 +231,10 @@ static bool WriteConfigTo(const std::wstring& dir) {
     c.tintOpacity = (DWORD)g_settings.tintOpacity;
     c.tintColor = g_settings.tintColor;
     c.log = g_settings.log ? 1 : 0;
+    c.cornerRadius = (DWORD)g_settings.cornerRadius;
+    c.borderWidth = (DWORD)g_settings.borderWidth;
+    c.shadow = g_settings.shadow ? 1 : 0;
+    c.searchTransparency = (DWORD)g_settings.searchTransparency;
     LeaveCriticalSection(&g_lock);
 
     std::wstring tmp = dir + L"\\config.tmp";
@@ -819,6 +848,35 @@ static void PublishSettings() {
     UpdateTrayTooltip();
 }
 
+static void ShowSettingsWindow();
+
+// Built-in themes. Order must match IDM_THEME_BASE + index and the theme combo.
+struct ThemePreset {
+    const wchar_t* id;
+    const wchar_t* name;
+    Settings s;
+};
+static const ThemePreset kThemes[] = {
+    { L"standard", L"标准",      { true, 1, 5,  0x202020, false, 8,  0, false, 0 } },
+    { L"frosted",  L"毛玻璃",    { true, 1, 30, 0x202020, false, 12, 1, true,  0 } },
+    { L"clear",    L"纯透",      { true, 0, 5,  0x202020, false, 8,  0, false, 0 } },
+    { L"dark",     L"暗色",      { true, 1, 60, 0x101010, false, 10, 1, true,  20 } },
+    { L"apple",    L"Apple 风",  { true, 1, 35, 0x48484A, false, 20, 1, true,  10 } },
+};
+static const int kThemeCount = (int)(sizeof(kThemes) / sizeof(kThemes[0]));
+
+static int MatchTheme(const Settings& s) {
+    for (int i = 0; i < kThemeCount; ++i) {
+        const Settings& t = kThemes[i].s;
+        if (s.enabled == t.enabled && s.mode == t.mode && s.tintOpacity == t.tintOpacity &&
+            s.tintColor == t.tintColor && s.cornerRadius == t.cornerRadius &&
+            s.borderWidth == t.borderWidth && s.shadow == t.shadow &&
+            s.searchTransparency == t.searchTransparency)
+            return i;
+    }
+    return -1;
+}
+
 static bool IsLowIntegrityProcess() {
     HANDLE token = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
@@ -843,6 +901,10 @@ static bool IsLowIntegrityProcess() {
 static void ApplyCmd(int cmd, int arg) {
     if (cmd == CMD_EXIT) {
         DestroyWindow(g_hwnd);
+        return;
+    }
+    if (cmd == CMD_SHOW_SETTINGS) {
+        ShowSettingsWindow();
         return;
     }
     if (cmd == CMD_AUTOSTART) {
@@ -900,15 +962,48 @@ static void ApplyCmd(int cmd, int arg) {
             changed = true;
         }
         break;
+    case CMD_CORNER:
+        if (arg < 0) arg = 0;
+        if (arg > 32) arg = 32;
+        if (g_settings.cornerRadius != arg) { g_settings.cornerRadius = arg; changed = true; }
+        break;
+    case CMD_BORDER:
+        if (arg < 0) arg = 0;
+        if (arg > 6) arg = 6;
+        if (g_settings.borderWidth != arg) { g_settings.borderWidth = arg; changed = true; }
+        break;
+    case CMD_SHADOW:
+        if (g_settings.shadow != (arg != 0)) { g_settings.shadow = arg != 0; changed = true; }
+        break;
+    case CMD_SEARCH:
+        if (arg < 0) arg = 0;
+        if (arg > 100) arg = 100;
+        if (g_settings.searchTransparency != arg) { g_settings.searchTransparency = arg; changed = true; }
+        break;
+    case CMD_THEME:
+        if (arg >= 0 && arg < kThemeCount) {
+            const Settings& t = kThemes[arg].s;
+            g_settings.enabled = t.enabled;
+            g_settings.mode = t.mode;
+            g_settings.tintOpacity = t.tintOpacity;
+            g_settings.tintColor = t.tintColor;
+            g_settings.cornerRadius = t.cornerRadius;
+            g_settings.borderWidth = t.borderWidth;
+            g_settings.shadow = t.shadow;
+            g_settings.searchTransparency = t.searchTransparency;
+            changed = true;
+        }
+        break;
     }
     snapshot = g_settings;
     LeaveCriticalSection(&g_lock);
     if (changed) {
         SaveSettings(snapshot);
         PublishSettings();
-        Log(L"settings enabled=%d mode=%d tint=%d color=%06lX log=%d",
+        Log(L"settings enabled=%d mode=%d tint=%d color=%06lX radius=%d border=%d shadow=%d search=%d log=%d",
             (int)snapshot.enabled, snapshot.mode, snapshot.tintOpacity,
-            (unsigned long)snapshot.tintColor, (int)snapshot.log);
+            (unsigned long)snapshot.tintColor, snapshot.cornerRadius, snapshot.borderWidth,
+            (int)snapshot.shadow, snapshot.searchTransparency, (int)snapshot.log);
     }
 }
 
@@ -931,7 +1026,17 @@ static void ShowTrayMenu() {
         AppendMenuW(sub, MF_STRING | (s.mode == 1 && s.tintOpacity == lv ? MF_CHECKED : 0),
                     IDM_OPACITY_BASE + lv, label);
     }
+    AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(sub, MF_STRING, IDM_OPACITY_CUSTOM, L"自定义…");
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)sub, L"亚克力浓度");
+    HMENU themeSub = CreatePopupMenu();
+    int curTheme = MatchTheme(s);
+    for (int i = 0; i < kThemeCount; ++i) {
+        AppendMenuW(themeSub, MF_STRING | (curTheme == i ? MF_CHECKED : 0),
+                    IDM_THEME_BASE + i, kThemes[i].name);
+    }
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)themeSub, L"主题");
+    AppendMenuW(menu, MF_STRING, IDM_SETTINGS, L"外观设置…");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_ICONS, IconsVisible() ? L"隐藏桌面图标" : L"显示桌面图标");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -946,6 +1051,344 @@ static void ShowTrayMenu() {
     TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, g_hwnd, nullptr);
     PostMessageW(g_hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
+}
+
+// ---------------------------------------------------------------------------
+// Appearance settings window (plain Win32 controls; no dialog resources)
+// ---------------------------------------------------------------------------
+static HWND g_settingsWnd = nullptr;
+static Settings g_settingsSnapshot;
+static bool g_settingsDialogDone = false;
+static bool g_settingsDialogBusy = false;
+static HBRUSH g_swatchBrush = nullptr;
+static DWORD g_swatchColor = 0x202020;
+
+static DWORD ParseHexColor(const wchar_t* text, DWORD fallback) {
+    while (*text == L' ' || *text == L'#' || *text == L'\t') ++text;
+    wchar_t* end = nullptr;
+    DWORD v = (DWORD)wcstoul(text, &end, 16);
+    if (end == text) return fallback;
+    return v & 0xFFFFFF;
+}
+
+static void DialogLabel(HWND hwnd, int id, const wchar_t* fmt, int v) {
+    wchar_t buf[32];
+    _snwprintf_s(buf, _countof(buf), _TRUNCATE, fmt, v);
+    SetDlgItemTextW(hwnd, id, buf);
+}
+
+static void RefreshDialogLabels(HWND hwnd) {
+    DialogLabel(hwnd, IDC_OPACITY_LABEL, L"%d%%",
+                (int)SendDlgItemMessageW(hwnd, IDC_OPACITY_SLIDER, TBM_GETPOS, 0, 0));
+    DialogLabel(hwnd, IDC_CORNER_LABEL, L"%d",
+                (int)SendDlgItemMessageW(hwnd, IDC_CORNER_SLIDER, TBM_GETPOS, 0, 0));
+    DialogLabel(hwnd, IDC_BORDER_LABEL, L"%d",
+                (int)SendDlgItemMessageW(hwnd, IDC_BORDER_SLIDER, TBM_GETPOS, 0, 0));
+    DialogLabel(hwnd, IDC_SEARCH_LABEL, L"%d%%",
+                (int)SendDlgItemMessageW(hwnd, IDC_SEARCH_SLIDER, TBM_GETPOS, 0, 0));
+}
+
+static int AddComboItem(HWND combo, const wchar_t* text) {
+    return (int)SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)text);
+}
+
+static void SettingsToControls(HWND hwnd, const Settings& s) {
+    SendDlgItemMessageW(hwnd, IDC_ENABLE, BM_SETCHECK, s.enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendDlgItemMessageW(hwnd, IDC_MODE, CB_SETCURSEL, s.mode ? 1 : 0, 0);
+    SendDlgItemMessageW(hwnd, IDC_OPACITY_SLIDER, TBM_SETPOS, TRUE, s.tintOpacity);
+    wchar_t col[16];
+    _snwprintf_s(col, _countof(col), _TRUNCATE, L"%06lX", (unsigned long)(s.tintColor & 0xFFFFFF));
+    SetDlgItemTextW(hwnd, IDC_COLOR_EDIT, col);
+    SendDlgItemMessageW(hwnd, IDC_CORNER_SLIDER, TBM_SETPOS, TRUE, s.cornerRadius);
+    SendDlgItemMessageW(hwnd, IDC_BORDER_SLIDER, TBM_SETPOS, TRUE, s.borderWidth);
+    SendDlgItemMessageW(hwnd, IDC_SHADOW, BM_SETCHECK, s.shadow ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendDlgItemMessageW(hwnd, IDC_SEARCH_SLIDER, TBM_SETPOS, TRUE, s.searchTransparency);
+    int ti = MatchTheme(s);
+    SendDlgItemMessageW(hwnd, IDC_THEME, CB_SETCURSEL, ti < 0 ? 0 : ti + 1, 0);
+}
+
+static void SettingsControlsToState(HWND hwnd, Settings& s) {
+    s.enabled = SendDlgItemMessageW(hwnd, IDC_ENABLE, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    int mode = (int)SendDlgItemMessageW(hwnd, IDC_MODE, CB_GETCURSEL, 0, 0);
+    s.mode = mode == 1 ? 1 : 0;
+    s.tintOpacity = (int)SendDlgItemMessageW(hwnd, IDC_OPACITY_SLIDER, TBM_GETPOS, 0, 0);
+    wchar_t col[32] = {};
+    GetDlgItemTextW(hwnd, IDC_COLOR_EDIT, col, _countof(col));
+    s.tintColor = ParseHexColor(col, s.tintColor);
+    s.cornerRadius = (int)SendDlgItemMessageW(hwnd, IDC_CORNER_SLIDER, TBM_GETPOS, 0, 0);
+    s.borderWidth = (int)SendDlgItemMessageW(hwnd, IDC_BORDER_SLIDER, TBM_GETPOS, 0, 0);
+    s.shadow = SendDlgItemMessageW(hwnd, IDC_SHADOW, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    s.searchTransparency = (int)SendDlgItemMessageW(hwnd, IDC_SEARCH_SLIDER, TBM_GETPOS, 0, 0);
+}
+
+static void SettingsPreview(HWND hwnd) {
+    if (g_settingsDialogBusy) return;
+    Settings ns;
+    EnterCriticalSection(&g_lock);
+    ns = g_settings;
+    LeaveCriticalSection(&g_lock);
+    SettingsControlsToState(hwnd, ns);
+    EnterCriticalSection(&g_lock);
+    g_settings = ns;
+    LeaveCriticalSection(&g_lock);
+    g_settingsDialogBusy = true;
+    int ti = MatchTheme(ns);
+    SendDlgItemMessageW(hwnd, IDC_THEME, CB_SETCURSEL, ti < 0 ? 0 : ti + 1, 0);
+    g_settingsDialogBusy = false;
+    PublishSettings();
+    RefreshDialogLabels(hwnd);
+    InvalidateRect(GetDlgItem(hwnd, IDC_COLOR_SWATCH), nullptr, TRUE);
+}
+
+static void ApplyThemeToDialog(HWND hwnd, const Settings& theme) {
+    Settings ns;
+    EnterCriticalSection(&g_lock);
+    ns = g_settings;
+    LeaveCriticalSection(&g_lock);
+    ns.enabled = true;
+    ns.mode = theme.mode;
+    ns.tintOpacity = theme.tintOpacity;
+    ns.tintColor = theme.tintColor;
+    ns.cornerRadius = theme.cornerRadius;
+    ns.borderWidth = theme.borderWidth;
+    ns.shadow = theme.shadow;
+    ns.searchTransparency = theme.searchTransparency;
+    g_settingsDialogBusy = true;
+    SettingsToControls(hwnd, ns);
+    g_settingsDialogBusy = false;
+    EnterCriticalSection(&g_lock);
+    g_settings = ns;
+    LeaveCriticalSection(&g_lock);
+    PublishSettings();
+    RefreshDialogLabels(hwnd);
+    InvalidateRect(GetDlgItem(hwnd, IDC_COLOR_SWATCH), nullptr, TRUE);
+}
+
+static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE: {
+        g_settingsDialogBusy = true;
+        auto mk = [hwnd](const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y,
+                         int w, int h, int id) -> HWND {
+            HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, x, y, w, h,
+                                     hwnd, (HMENU)(INT_PTR)id, g_hInst, nullptr);
+            if (c) SendMessageW(c, WM_SETFONT, (WPARAM)GetStockObject(DEFAULT_GUI_FONT), TRUE);
+            return c;
+        };
+        mk(L"STATIC", L"主题", 0, 20, 16, 60, 18, 0);
+        HWND hTheme = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 84, 12, 180, 200, IDC_THEME);
+        AddComboItem(hTheme, L"自定义");
+        for (int i = 0; i < kThemeCount; ++i) AddComboItem(hTheme, kThemes[i].name);
+        mk(L"BUTTON", L"启用透明效果", BS_AUTOCHECKBOX | WS_TABSTOP, 84, 44, 140, 20, IDC_ENABLE);
+        mk(L"STATIC", L"背景模式", 0, 20, 74, 60, 18, 0);
+        HWND hMode = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 84, 70, 140, 120, IDC_MODE);
+        AddComboItem(hMode, L"完全透明");
+        AddComboItem(hMode, L"亚克力模糊");
+        mk(L"STATIC", L"亚克力浓度", 0, 20, 108, 72, 18, 0);
+        HWND hOp = mk(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_AUTOTICKS | TBS_TOOLTIPS | WS_TABSTOP,
+                      96, 102, 240, 28, IDC_OPACITY_SLIDER);
+        SendMessageW(hOp, TBM_SETRANGE, TRUE, MAKELONG(1, 100));
+        SendMessageW(hOp, TBM_SETTICFREQ, 10, 0);
+        mk(L"STATIC", L"5%", 0, 348, 108, 50, 18, IDC_OPACITY_LABEL);
+        mk(L"STATIC", L"色调颜色", 0, 20, 144, 60, 18, 0);
+        mk(L"EDIT", L"", ES_UPPERCASE | ES_AUTOHSCROLL | WS_TABSTOP, 84, 140, 80, 22, IDC_COLOR_EDIT);
+        mk(L"BUTTON", L"选择…", BS_PUSHBUTTON | WS_TABSTOP, 170, 139, 64, 24, IDC_COLOR_BTN);
+        mk(L"STATIC", L"", SS_SUNKEN, 242, 141, 44, 20, IDC_COLOR_SWATCH);
+        mk(L"STATIC", L"圆角半径", 0, 20, 176, 72, 18, 0);
+        HWND hCorner = mk(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_AUTOTICKS | TBS_TOOLTIPS | WS_TABSTOP,
+                          96, 170, 240, 28, IDC_CORNER_SLIDER);
+        SendMessageW(hCorner, TBM_SETRANGE, TRUE, MAKELONG(0, 32));
+        SendMessageW(hCorner, TBM_SETTICFREQ, 4, 0);
+        mk(L"STATIC", L"8", 0, 348, 176, 50, 18, IDC_CORNER_LABEL);
+        mk(L"STATIC", L"边框宽度", 0, 20, 208, 72, 18, 0);
+        HWND hBorder = mk(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_AUTOTICKS | TBS_TOOLTIPS | WS_TABSTOP,
+                          96, 202, 240, 28, IDC_BORDER_SLIDER);
+        SendMessageW(hBorder, TBM_SETRANGE, TRUE, MAKELONG(0, 6));
+        SendMessageW(hBorder, TBM_SETTICFREQ, 1, 0);
+        mk(L"STATIC", L"0", 0, 348, 208, 50, 18, IDC_BORDER_LABEL);
+        mk(L"BUTTON", L"添加阴影", BS_AUTOCHECKBOX | WS_TABSTOP, 84, 234, 140, 20, IDC_SHADOW);
+        mk(L"STATIC", L"搜索框透明度", 0, 20, 268, 84, 18, 0);
+        HWND hSearch = mk(TRACKBAR_CLASSW, L"", TBS_HORZ | TBS_AUTOTICKS | TBS_TOOLTIPS | WS_TABSTOP,
+                          108, 262, 228, 28, IDC_SEARCH_SLIDER);
+        SendMessageW(hSearch, TBM_SETRANGE, TRUE, MAKELONG(0, 100));
+        SendMessageW(hSearch, TBM_SETTICFREQ, 10, 0);
+        mk(L"STATIC", L"0%", 0, 348, 268, 50, 18, IDC_SEARCH_LABEL);
+        mk(L"BUTTON", L"恢复默认", BS_PUSHBUTTON | WS_TABSTOP, 20, 306, 84, 26, IDC_RESET);
+        mk(L"BUTTON", L"取消", BS_PUSHBUTTON | WS_TABSTOP, 296, 306, 64, 26, IDCANCEL);
+        mk(L"BUTTON", L"确定", BS_DEFPUSHBUTTON | WS_TABSTOP, 366, 306, 64, 26, IDOK);
+        EnterCriticalSection(&g_lock);
+        Settings cur = g_settings;
+        LeaveCriticalSection(&g_lock);
+        SettingsToControls(hwnd, cur);
+        g_settingsDialogBusy = false;
+        RefreshDialogLabels(hwnd);
+        return 0;
+    }
+    case WM_CTLCOLORSTATIC: {
+        if ((HWND)lp == GetDlgItem(hwnd, IDC_COLOR_SWATCH)) {
+            wchar_t t[32] = {};
+            GetDlgItemTextW(hwnd, IDC_COLOR_EDIT, t, _countof(t));
+            DWORD c = ParseHexColor(t, g_swatchColor);
+            if (!g_swatchBrush || c != g_swatchColor) {
+                if (g_swatchBrush) DeleteObject(g_swatchBrush);
+                g_swatchColor = c;
+                g_swatchBrush = CreateSolidBrush(RGB((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF));
+            }
+            SetBkColor((HDC)wp, RGB((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF));
+            return (LRESULT)g_swatchBrush;
+        }
+        break;
+    }
+    case WM_HSCROLL: {
+        HWND ctl = (HWND)lp;
+        if (ctl && !g_settingsDialogBusy) {
+            int id = GetDlgCtrlID(ctl);
+            if (id == IDC_OPACITY_SLIDER || id == IDC_CORNER_SLIDER ||
+                id == IDC_BORDER_SLIDER || id == IDC_SEARCH_SLIDER) {
+                SettingsPreview(hwnd);
+            }
+        }
+        return 0;
+    }
+    case WM_COMMAND: {
+        if (g_settingsDialogBusy) return 0;
+        int id = LOWORD(wp);
+        int code = HIWORD(wp);
+        if (id == IDC_THEME && code == CBN_SELCHANGE) {
+            int idx = (int)SendDlgItemMessageW(hwnd, IDC_THEME, CB_GETCURSEL, 0, 0);
+            if (idx >= 1 && idx <= kThemeCount) {
+                ApplyThemeToDialog(hwnd, kThemes[idx - 1].s);
+            } else {
+                int ti = MatchTheme([&]() {
+                    Settings s;
+                    EnterCriticalSection(&g_lock);
+                    s = g_settings;
+                    LeaveCriticalSection(&g_lock);
+                    return s;
+                }());
+                g_settingsDialogBusy = true;
+                SendDlgItemMessageW(hwnd, IDC_THEME, CB_SETCURSEL, ti < 0 ? 0 : ti + 1, 0);
+                g_settingsDialogBusy = false;
+            }
+            return 0;
+        }
+        if (id == IDC_MODE && code == CBN_SELCHANGE) { SettingsPreview(hwnd); return 0; }
+        if (id == IDC_COLOR_EDIT && code == EN_CHANGE) { SettingsPreview(hwnd); return 0; }
+        if (code == BN_CLICKED) {
+            if (id == IDC_ENABLE || id == IDC_SHADOW) { SettingsPreview(hwnd); return 0; }
+            if (id == IDC_COLOR_BTN) {
+                wchar_t t[32] = {};
+                GetDlgItemTextW(hwnd, IDC_COLOR_EDIT, t, _countof(t));
+                DWORD c = ParseHexColor(t, 0x202020);
+                CHOOSECOLORW cc{};
+                cc.lStructSize = sizeof(cc);
+                cc.hwndOwner = hwnd;
+                static COLORREF custom[16] = {};
+                cc.lpCustColors = custom;
+                cc.rgbResult = RGB((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF);
+                cc.Flags = CC_FULLOPEN | CC_RGBINIT;
+                if (ChooseColorW(&cc)) {
+                    wchar_t buf[16];
+                    _snwprintf_s(buf, _countof(buf), _TRUNCATE, L"%02X%02X%02X",
+                                 GetRValue(cc.rgbResult), GetGValue(cc.rgbResult), GetBValue(cc.rgbResult));
+                    g_settingsDialogBusy = true;
+                    SetDlgItemTextW(hwnd, IDC_COLOR_EDIT, buf);
+                    g_settingsDialogBusy = false;
+                    SettingsPreview(hwnd);
+                }
+                return 0;
+            }
+            if (id == IDC_RESET) {
+                ApplyThemeToDialog(hwnd, kThemes[0].s);
+                return 0;
+            }
+            if (id == IDOK) {
+                Settings ns;
+                EnterCriticalSection(&g_lock);
+                ns = g_settings;
+                LeaveCriticalSection(&g_lock);
+                SettingsControlsToState(hwnd, ns);
+                EnterCriticalSection(&g_lock);
+                g_settings = ns;
+                LeaveCriticalSection(&g_lock);
+                SaveSettings(ns);
+                PublishSettings();
+                g_settingsDialogDone = true;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+            if (id == IDCANCEL) {
+                EnterCriticalSection(&g_lock);
+                g_settings = g_settingsSnapshot;
+                LeaveCriticalSection(&g_lock);
+                PublishSettings();
+                g_settingsDialogDone = true;
+                DestroyWindow(hwnd);
+                return 0;
+            }
+        }
+        return 0;
+    }
+    case WM_CLOSE:
+        PostMessageW(hwnd, WM_COMMAND, IDCANCEL, 0);
+        return 0;
+    case WM_DESTROY:
+        if (!g_settingsDialogDone) {
+            EnterCriticalSection(&g_lock);
+            g_settings = g_settingsSnapshot;
+            LeaveCriticalSection(&g_lock);
+            PublishSettings();
+        }
+        if (g_swatchBrush) { DeleteObject(g_swatchBrush); g_swatchBrush = nullptr; }
+        g_settingsWnd = nullptr;
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void ShowSettingsWindow() {
+    if (g_settingsWnd) {
+        // Raise reliably: on this system a plain HWND_TOP raise is a no-op for
+        // this window, but topmost-then-notopmost moves it to the top band.
+        SetWindowPos(g_settingsWnd, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetWindowPos(g_settingsWnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetForegroundWindow(g_settingsWnd);
+        return;
+    }
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = SettingsWndProc;
+    wc.hInstance = g_hInst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.lpszClassName = L"StartGlassSettingsWindow";
+    wc.hIcon = g_icon;
+    RegisterClassExW(&wc);
+    EnterCriticalSection(&g_lock);
+    g_settingsSnapshot = g_settings;
+    LeaveCriticalSection(&g_lock);
+    g_settingsDialogDone = false;
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+    RECT rc = { 0, 0, 450, 350 };
+    AdjustWindowRectEx(&rc, style, FALSE, 0);
+    int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    int x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
+    int y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
+    g_settingsWnd = CreateWindowExW(WS_EX_APPWINDOW, L"StartGlassSettingsWindow",
+                                    L"StartGlass 外观设置", style, x, y, w, h,
+                                    nullptr, nullptr, g_hInst, nullptr);
+    if (g_settingsWnd) {
+        // A window first created hidden keeps a bottom z-order position, and a
+        // plain HWND_TOP raise is a no-op here; topmost-then-notopmost works.
+        SetWindowPos(g_settingsWnd, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetWindowPos(g_settingsWnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        UpdateWindow(g_settingsWnd);
+        SetForegroundWindow(g_settingsWnd);
+    }
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -975,6 +1418,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             on = g_settings.log;
             LeaveCriticalSection(&g_lock);
             ApplyCmd(CMD_LOG, on ? 0 : 1);
+        } else if (id >= IDM_THEME_BASE + 1 && id <= IDM_THEME_BASE + kThemeCount) {
+            ApplyCmd(CMD_THEME, id - IDM_THEME_BASE - 1);
+        } else if (id == IDM_SETTINGS || id == IDM_OPACITY_CUSTOM) {
+            ApplyCmd(CMD_SHOW_SETTINGS, 0);
         } else if (id == IDM_EXIT) ApplyCmd(CMD_EXIT, 0);
         return 0;
     }
@@ -1022,6 +1469,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     g_hInst = hInst;
     InitializeCriticalSection(&g_lock);
+    INITCOMMONCONTROLSEX icc{};
+    icc.dwSize = sizeof(icc);
+    icc.dwICC = ICC_BAR_CLASSES | ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES;
+    InitCommonControlsEx(&icc);
 
     if (IsLowIntegrityProcess()) {
         MessageBoxW(nullptr,
@@ -1039,6 +1490,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     std::vector<std::pair<int, int>> cmds;
     bool cliAutostart = false, cliNoAutostart = false, cliLog = false, cliNoLog = false;
     bool cliExit = false;
+    bool cliShowSettings = false;
     bool cliIconCmd = false;
     bool hasNonIconArg = false;
     std::wstring logFileArg;
@@ -1070,6 +1522,20 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         else if (a == L"--toggle-icons") { cmds.push_back({ CMD_TOGGLE_ICONS, 0 }); cliIconCmd = true; }
         else if (a == L"--hide-icons") { cmds.push_back({ CMD_HIDE_ICONS, 0 }); cliIconCmd = true; }
         else if (a == L"--show-icons") { cmds.push_back({ CMD_SHOW_ICONS, 0 }); cliIconCmd = true; }
+        else if (a == L"--theme" && i + 1 < argc) {
+            std::wstring id = argv[++i];
+            for (int t = 0; t < kThemeCount; ++t) {
+                if (id == kThemes[t].id) { cmds.push_back({ CMD_THEME, t }); hasNonIconArg = true; break; }
+            }
+        } else if (a == L"--radius" && i + 1 < argc) {
+            cmds.push_back({ CMD_CORNER, _wtoi(argv[++i]) }); hasNonIconArg = true;
+        } else if (a == L"--border" && i + 1 < argc) {
+            cmds.push_back({ CMD_BORDER, _wtoi(argv[++i]) }); hasNonIconArg = true;
+        } else if (a == L"--shadow") { cmds.push_back({ CMD_SHADOW, 1 }); hasNonIconArg = true; }
+        else if (a == L"--noshadow") { cmds.push_back({ CMD_SHADOW, 0 }); hasNonIconArg = true; }
+        else if (a == L"--search" && i + 1 < argc) {
+            cmds.push_back({ CMD_SEARCH, _wtoi(argv[++i]) }); hasNonIconArg = true;
+        } else if (a == L"--show-settings") { cliShowSettings = true; hasNonIconArg = true; }
     }
     if (argc > 0) LocalFree(argv);
 
@@ -1080,6 +1546,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         if (hwnd) {
             if (cliExit) SendMessageW(hwnd, WM_APP_CMD, CMD_EXIT, 0);
             for (const auto& c : cmds) SendMessageW(hwnd, WM_APP_CMD, (WPARAM)c.first, (LPARAM)c.second);
+            if (cliShowSettings) SendMessageW(hwnd, WM_APP_CMD, CMD_SHOW_SETTINGS, 0);
             if (cliLog) SendMessageW(hwnd, WM_APP_CMD, CMD_LOG, 1);
             if (cliNoLog) SendMessageW(hwnd, WM_APP_CMD, CMD_LOG, 0);
             if (cliAutostart) SetAutostart(true);
@@ -1122,6 +1589,23 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         case CMD_MODE: s.mode = c.second; break;
         case CMD_OPACITY: s.tintOpacity = c.second; break;
         case CMD_COLOR: s.tintColor = (DWORD)c.second; break;
+        case CMD_CORNER: s.cornerRadius = c.second; break;
+        case CMD_BORDER: s.borderWidth = c.second; break;
+        case CMD_SHADOW: s.shadow = c.second != 0; break;
+        case CMD_SEARCH: s.searchTransparency = c.second; break;
+        case CMD_THEME:
+            if (c.second >= 0 && c.second < kThemeCount) {
+                const Settings& t = kThemes[c.second].s;
+                s.enabled = t.enabled;
+                s.mode = t.mode;
+                s.tintOpacity = t.tintOpacity;
+                s.tintColor = t.tintColor;
+                s.cornerRadius = t.cornerRadius;
+                s.borderWidth = t.borderWidth;
+                s.shadow = t.shadow;
+                s.searchTransparency = t.searchTransparency;
+            }
+            break;
         }
     }
     if (cliLog) s.log = true;
@@ -1210,8 +1694,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
     g_active = true;
     PublishSettings();
-    Log(L"host started: enabled=%d mode=%d tint=%d color=%06lX log=%d",
-        (int)s.enabled, s.mode, s.tintOpacity, (unsigned long)s.tintColor, (int)s.log);
+    Log(L"host started: enabled=%d mode=%d tint=%d color=%06lX radius=%d border=%d shadow=%d search=%d log=%d",
+        (int)s.enabled, s.mode, s.tintOpacity, (unsigned long)s.tintColor, s.cornerRadius,
+        s.borderWidth, (int)s.shadow, s.searchTransparency, (int)s.log);
+
+    if (cliShowSettings) PostMessageW(g_hwnd, WM_APP_CMD, CMD_SHOW_SETTINGS, 0);
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {

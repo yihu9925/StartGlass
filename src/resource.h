@@ -13,4 +13,32 @@
 #define IDM_EXIT        2203
 #define IDM_ICONS       2204
 
+#define IDM_THEME_BASE     2300
+#define IDM_THEME_STANDARD 2301
+#define IDM_THEME_FROSTED  2302
+#define IDM_THEME_CLEAR    2303
+#define IDM_THEME_DARK     2304
+#define IDM_THEME_APPLE    2305
+#define IDM_SETTINGS       2306
+#define IDM_OPACITY_CUSTOM 2307
+
+// Settings window controls
+#define IDC_THEME        3001
+#define IDC_ENABLE       3002
+#define IDC_MODE         3003
+#define IDC_OPACITY_EDIT 3004
+#define IDC_OPACITY_SLIDER 3005
+#define IDC_COLOR_EDIT   3006
+#define IDC_COLOR_BTN    3007
+#define IDC_COLOR_SWATCH 3008
+#define IDC_CORNER_SLIDER 3009
+#define IDC_BORDER_SLIDER 3010
+#define IDC_SHADOW       3011
+#define IDC_SEARCH_SLIDER 3012
+#define IDC_RESET        3013
+#define IDC_OPACITY_LABEL 3014
+#define IDC_CORNER_LABEL 3015
+#define IDC_BORDER_LABEL 3016
+#define IDC_SEARCH_LABEL 3017
+
 #endif

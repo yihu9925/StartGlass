@@ -12,6 +12,7 @@
 #include <xamlom.h>
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Numerics.h>
 #include <winrt/Windows.UI.h>
 #include <winrt/Windows.UI.Xaml.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
@@ -95,6 +96,10 @@ struct Settings {
     int mode = 0;            // 0 = clear (fully transparent), 1 = acrylic
     int tintOpacity = 5;     // 0..100
     DWORD tintColor = 0x202020;
+    int cornerRadius = 8;    // 0..32 DIP
+    int borderWidth = 0;     // 0..6 DIP
+    int shadow = 0;          // 0/1
+    int searchTransparency = 0; // 0..100, 0 = untouched, 100 = fully transparent
 };
 
 static DWORD RegReadDword(HKEY key, const wchar_t* name, DWORD def) {
@@ -123,11 +128,13 @@ static Settings LoadSettings() {
             if (h != INVALID_HANDLE_VALUE) {
                 struct Raw {
                     DWORD magic, version, size, seq, enabled, active, mode, tintOpacity, tintColor, log;
+                    DWORD cornerRadius, borderWidth, shadow, searchTransparency;
                 };
                 Raw r{};
                 DWORD got = 0;
                 bool ok = ReadFile(h, &r, sizeof(r), &got, nullptr) == TRUE &&
-                          got >= sizeof(r) && r.magic == 0x31434753 && r.version == 1;
+                          got >= 10 * sizeof(DWORD) && r.magic == 0x31434753 &&
+                          (r.version == 1 || r.version == 2);
                 CloseHandle(h);
                 if (ok) {
                     s.enabled = r.enabled != 0;
@@ -136,6 +143,12 @@ static Settings LoadSettings() {
                     s.tintOpacity = (int)r.tintOpacity;
                     s.tintColor = r.tintColor;
                     s.log = r.log != 0;
+                    if (r.version >= 2 && got >= sizeof(r)) {
+                        s.cornerRadius = (int)r.cornerRadius;
+                        s.borderWidth = (int)r.borderWidth;
+                        s.shadow = (int)r.shadow;
+                        s.searchTransparency = (int)r.searchTransparency;
+                    }
                     loaded = true;
                 }
             }
@@ -152,6 +165,10 @@ static Settings LoadSettings() {
             s.tintOpacity = (int)RegReadDword(k, L"TintOpacity", 5);
             s.tintColor = RegReadDword(k, L"TintColor", 0x202020);
             s.log = RegReadDword(k, L"Log", 0) != 0;
+            s.cornerRadius = (int)RegReadDword(k, L"CornerRadius", 8);
+            s.borderWidth = (int)RegReadDword(k, L"BorderWidth", 0);
+            s.shadow = (int)RegReadDword(k, L"Shadow", 0);
+            s.searchTransparency = (int)RegReadDword(k, L"SearchTransparency", 0);
             RegCloseKey(k);
         }
     }
@@ -159,6 +176,13 @@ static Settings LoadSettings() {
     if (s.tintOpacity > 100) s.tintOpacity = 100;
     if (s.mode < 0 || s.mode > 1) s.mode = 0;
     s.tintColor &= 0xFFFFFF;
+    if (s.cornerRadius < 0) s.cornerRadius = 0;
+    if (s.cornerRadius > 32) s.cornerRadius = 32;
+    if (s.borderWidth < 0) s.borderWidth = 0;
+    if (s.borderWidth > 6) s.borderWidth = 6;
+    if (s.shadow != 0) s.shadow = 1;
+    if (s.searchTransparency < 0) s.searchTransparency = 0;
+    if (s.searchTransparency > 100) s.searchTransparency = 100;
     return s;
 }
 
@@ -265,13 +289,21 @@ static const wchar_t* RoleName(Role r) {
     }
 }
 
+// Bit flags: a style record may combine the panel background role with the
+// search-box role (the Start menu search field is itself a Border#BorderElement).
+enum { TK_BG = 1, TK_OVERLAY = 2, TK_CHILD = 4, TK_SEARCH = 8 };
+
 static int TargetKind(const std::wstring& name) {
     Role role = (Role)g_role.load(std::memory_order_relaxed);
     if (role == Role::StartMenu) {
-        if (name == L"AcrylicBorder" || name == L"AppBorder" || name == L"AccentAppBorder" || name == L"BorderElement")
-            return 1;
+        if (name == L"AcrylicBorder" || name == L"AppBorder" || name == L"AccentAppBorder")
+            return TK_BG;
         if (name == L"AcrylicOverlay" || name == L"LayerBorder" || name == L"AccentLayerBorder")
-            return 2;
+            return TK_OVERLAY;
+        if (name == L"BorderElement" || name == L"TaskbarSearchBackground")
+            return TK_BG | TK_SEARCH;
+        if (name == L"SearchBoxToggleButton" || name == L"SearchBoxControl" || name == L"SearchTextBox")
+            return TK_SEARCH;
         return 0;
     }
     // Notification center, calendar, control center, media flyout, toasts and
@@ -280,12 +312,12 @@ static int TargetKind(const std::wstring& name) {
         name == L"ControlCenterRegion" || name == L"MediaTransportControlsRegion" ||
         name == L"ToastBackgroundBorder" || name == L"ToastBackgroundBorder2" ||
         name == L"OverflowFlyoutBackgroundBorder")
-        return 1;
+        return TK_BG;
     if (name == L"CalendarHeaderMinimizedOverlay" || name == L"FocusGrid" ||
         name == L"MediaTransportControlsRoot" || name == L"PageContent" ||
         name == L"FullScreenPageRoot" || name == L"PageHeader" ||
         name == L"FlexibleNormalToastView" || name == L"OverflowRootGrid")
-        return 3;
+        return TK_CHILD;
     return 0;
 }
 
@@ -318,6 +350,19 @@ static bool CanHaveBackground(wux::FrameworkElement const& fe) {
            fe.try_as<wux::Controls::ContentPresenter>();
 }
 
+static bool GetCornerRadius(wux::FrameworkElement const& fe, wux::CornerRadius& out) {
+    if (auto b = fe.try_as<wux::Controls::Border>()) { out = b.CornerRadius(); return true; }
+    if (auto g = fe.try_as<wux::Controls::Grid>()) { out = g.CornerRadius(); return true; }
+    if (auto p = fe.try_as<wux::Controls::StackPanel>()) { out = p.CornerRadius(); return true; }
+    return false;
+}
+
+static void SetCornerRadius(wux::FrameworkElement const& fe, wux::CornerRadius const& c) {
+    if (auto b = fe.try_as<wux::Controls::Border>()) b.CornerRadius(c);
+    else if (auto g = fe.try_as<wux::Controls::Grid>()) g.CornerRadius(c);
+    else if (auto p = fe.try_as<wux::Controls::StackPanel>()) p.CornerRadius(c);
+}
+
 struct StyleRecord {
     winrt::weak_ref<wux::FrameworkElement> element;
     const void* key = nullptr;
@@ -333,6 +378,19 @@ struct StyleRecord {
     bool applied = false;
     DWORD appliedTint = 0;
     double appliedOpacity = 0.0;
+    // Appearance extensions (captured once when the element is first seen open).
+    bool hasCorner = false;
+    wux::CornerRadius origCorner{};
+    bool hasBorderProps = false;
+    wux::Thickness origBorderThickness{};
+    wuim::Brush origBorderBrush{ nullptr };
+    wuim::Brush workBorderBrush{ nullptr };
+    bool hasShadow = false;
+    wuim::Shadow origShadow{ nullptr };
+    winrt::Windows::Foundation::Numerics::float3 origTranslation{};
+    wuim::ThemeShadow workShadow{ nullptr };
+    bool hasOpacity = false;
+    double origOpacity = 1.0;
 };
 
 static thread_local std::vector<StyleRecord> g_styles;   // per XAML UI thread
@@ -387,7 +445,21 @@ static void LogBrushInfo(const wchar_t* name, wuim::Brush const& b) {
 
 static void CaptureRecord(StyleRecord& rec, wux::FrameworkElement const& fe) {
     rec.origBackground = GetBackground(fe);
-    rec.origVisibility = fe.as<wux::UIElement>().Visibility();
+    auto uie = fe.as<wux::UIElement>();
+    rec.origVisibility = uie.Visibility();
+    try {
+        if (GetCornerRadius(fe, rec.origCorner)) rec.hasCorner = true;
+        if (auto b = fe.try_as<wux::Controls::Border>()) {
+            rec.hasBorderProps = true;
+            rec.origBorderThickness = b.BorderThickness();
+            rec.origBorderBrush = b.BorderBrush();
+        }
+        rec.hasShadow = true;
+        rec.origShadow = uie.Shadow();
+        rec.origTranslation = uie.Translation();
+        rec.hasOpacity = true;
+        rec.origOpacity = uie.Opacity();
+    } catch (...) {}
     if (auto acrylic = rec.origBackground.try_as<wuim::AcrylicBrush>()) {
         rec.origIsAcrylic = true;
         BrushOrig o = RecordBrushOrig(winrt::get_abi(acrylic), acrylic);
@@ -413,7 +485,7 @@ static void ApplyRecord(StyleRecord& rec, const Settings& s, bool want) {
     auto fe = rec.element.get();
     if (!fe) return;
     try {
-        if (rec.kind == 1) {
+        if (rec.kind & TK_BG) {
             auto bg = GetBackground(fe);
             wuim::AcrylicBrush cur = bg ? bg.try_as<wuim::AcrylicBrush>() : nullptr;
             if (!want) {
@@ -499,11 +571,65 @@ static void ApplyRecord(StyleRecord& rec, const Settings& s, bool want) {
                     rec.appliedOpacity = wantOp;
                 }
             }
-        } else if (rec.kind == 2) {
+        } else if (rec.kind & TK_OVERLAY) {
             fe.as<wux::UIElement>().Visibility(want ? wux::Visibility::Collapsed : rec.origVisibility);
-        } else {
+        } else if (rec.kind & TK_CHILD) {
             // kind 3: make transparent while enabled, restore otherwise
             SetBackground(fe, want ? nullptr : rec.origBackground);
+        }
+        // Appearance extensions for panel backgrounds: corner radius, border, shadow.
+        if (rec.kind & TK_BG) {
+            auto uie = fe.as<wux::UIElement>();
+            if (rec.hasCorner) {
+                if (want) {
+                    float r = (float)s.cornerRadius;
+                    SetCornerRadius(fe, wux::CornerRadius{r, r, r, r});
+                } else {
+                    SetCornerRadius(fe, rec.origCorner);
+                }
+            }
+            if (rec.hasBorderProps) {
+                if (auto b = fe.try_as<wux::Controls::Border>()) {
+                    if (want && s.borderWidth > 0) {
+                        float w = (float)s.borderWidth;
+                        b.BorderThickness(wux::Thickness{w, w, w, w});
+                        winrt::Windows::UI::Color c{};
+                        c.A = 0x40;
+                        double luma = 0.299 * (double)((s.tintColor >> 16) & 0xFF) +
+                                      0.587 * (double)((s.tintColor >> 8) & 0xFF) +
+                                      0.114 * (double)(s.tintColor & 0xFF);
+                        BYTE v = luma < 128 ? 255 : 0;
+                        c.R = c.G = c.B = v;
+                        if (auto sb = rec.workBorderBrush.try_as<wuim::SolidColorBrush>()) {
+                            sb.Color(c);
+                        } else {
+                            rec.workBorderBrush = wuim::SolidColorBrush(c);
+                        }
+                        b.BorderBrush(rec.workBorderBrush);
+                    } else {
+                        b.BorderThickness(rec.origBorderThickness);
+                        b.BorderBrush(rec.origBorderBrush);
+                    }
+                }
+            }
+            if (rec.hasShadow) {
+                if (want && s.shadow) {
+                    if (!rec.workShadow) rec.workShadow = wuim::ThemeShadow();
+                    uie.Shadow(rec.workShadow);
+                    uie.Translation(winrt::Windows::Foundation::Numerics::float3{ 0.0f, 0.0f, 32.0f });
+                } else {
+                    uie.Shadow(rec.origShadow);
+                    uie.Translation(rec.origTranslation);
+                }
+            }
+        }
+        // Search box transparency (Start/Search window search field).
+        if (rec.kind & TK_SEARCH) {
+            if (rec.hasOpacity) {
+                double mul = want ? (100 - s.searchTransparency) / 100.0 : 1.0;
+                if (mul < 0.0) mul = 0.0;
+                fe.as<wux::UIElement>().Opacity(rec.origOpacity * mul);
+            }
         }
     } catch (winrt::hresult_error const& ex) {
         Log(L"apply error %08X %ls", (unsigned)ex.code(), ex.message().c_str());
@@ -625,7 +751,7 @@ private:
                         std::wstring name(fe.Name().c_str());
                         int kind = TargetKind(name);
                         if (kind) {
-                            if (kind == 2 || CanHaveBackground(fe)) {
+                            if ((kind & (TK_OVERLAY | TK_SEARCH)) || CanHaveBackground(fe)) {
                                 OnElementSeen(fe, kind);
                             }
                             if (g_uiSettings.log) {
@@ -958,13 +1084,15 @@ static void UiApplySettings(void*) {
     static thread_local bool loggedOnce = false;
     if (!loggedOnce || lastOpenLogged != (int)g_menuOpen || lastLogged.enabled != s.enabled ||
         lastLogged.active != s.active || lastLogged.mode != s.mode ||
-        lastLogged.tintOpacity != s.tintOpacity || lastLogged.tintColor != s.tintColor) {
+        lastLogged.tintOpacity != s.tintOpacity || lastLogged.tintColor != s.tintColor ||
+        lastLogged.cornerRadius != s.cornerRadius || lastLogged.borderWidth != s.borderWidth ||
+        lastLogged.shadow != s.shadow || lastLogged.searchTransparency != s.searchTransparency) {
         loggedOnce = true;
         lastLogged = s;
         lastOpenLogged = (int)g_menuOpen;
-        Log(L"apply enabled=%d active=%d mode=%d tint=%d color=%06lX open=%d",
+        Log(L"apply enabled=%d active=%d mode=%d tint=%d color=%06lX radius=%d border=%d shadow=%d search=%d open=%d",
             (int)s.enabled, (int)s.active, s.mode, s.tintOpacity, (unsigned long)s.tintColor,
-            (int)g_menuOpen);
+            s.cornerRadius, s.borderWidth, s.shadow, s.searchTransparency, (int)g_menuOpen);
     }
     ApplyAll(s);
 }
@@ -1027,9 +1155,10 @@ static DWORD WINAPI ModThread(LPVOID) {
     InitLogPath();
     Role role = DetectRole();
     g_role.store((int)role);
-    Log(L"mod loaded role=%ls pid=%lu settings enabled=%d active=%d mode=%d tint=%d color=%06lX log=%d",
+    Log(L"mod loaded role=%ls pid=%lu settings enabled=%d active=%d mode=%d tint=%d color=%06lX radius=%d border=%d shadow=%d search=%d log=%d",
         RoleName(role), GetCurrentProcessId(), (int)initial.enabled, (int)initial.active, initial.mode,
-        initial.tintOpacity, (unsigned long)initial.tintColor, (int)initial.log);
+        initial.tintOpacity, (unsigned long)initial.tintColor, initial.cornerRadius, initial.borderWidth,
+        initial.shadow, initial.searchTransparency, (int)initial.log);
 
     wchar_t mname[64];
     _snwprintf_s(mname, _countof(mname), _TRUNCATE, L"Local\\StartGlassMod_%lu", GetCurrentProcessId());
@@ -1073,7 +1202,9 @@ static DWORD WINAPI ModThread(LPVOID) {
             Settings s = LoadSettings();
             if (s.log != g_logOn.load()) g_logOn = s.log;
             bool changed = s.enabled != last.enabled || s.active != last.active || s.mode != last.mode ||
-                           s.tintOpacity != last.tintOpacity || s.tintColor != last.tintColor;
+                           s.tintOpacity != last.tintOpacity || s.tintColor != last.tintColor ||
+                           s.cornerRadius != last.cornerRadius || s.borderWidth != last.borderWidth ||
+                           s.shadow != last.shadow || s.searchTransparency != last.searchTransparency;
             if (changed) {
                 last = s;
                 BroadcastUiApply();

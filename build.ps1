@@ -75,7 +75,7 @@ try {
     & $gxx -std=c++17 -municode -mwindows -O2 -s -finput-charset=UTF-8 -fexec-charset=UTF-8 `
         -static -static-libgcc -static-libstdc++ -Wall -Wextra -Wno-unused-parameter `
         src\startglass.cpp build\app_res.o -o build\StartGlass.exe `
-        -lshell32 -luser32 -ladvapi32 -lkernel32
+        -lshell32 -luser32 -ladvapi32 -lgdi32 -lcomctl32 -lcomdlg32 -lkernel32
     if ($LASTEXITCODE -ne 0) { throw "Host build failed." }
 } finally {
     Pop-Location
