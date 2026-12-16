@@ -291,7 +291,7 @@ static const wchar_t* RoleName(Role r) {
 
 // Bit flags: a style record may combine the panel background role with the
 // search-box role (the Start menu search field is itself a Border#BorderElement).
-enum { TK_BG = 1, TK_OVERLAY = 2, TK_CHILD = 4, TK_SEARCH = 8 };
+enum { TK_BG = 1, TK_OVERLAY = 2, TK_CHILD = 4, TK_SEARCH = 8, TK_SHADOW = 16 };
 
 static int TargetKind(const std::wstring& name) {
     Role role = (Role)g_role.load(std::memory_order_relaxed);
@@ -304,6 +304,8 @@ static int TargetKind(const std::wstring& name) {
             return TK_BG | TK_SEARCH;
         if (name == L"SearchBoxToggleButton" || name == L"SearchBoxControl" || name == L"SearchTextBox")
             return TK_SEARCH;
+        if (name == L"StartDropShadow" || name == L"dropshadow")
+            return TK_SHADOW;
         return 0;
     }
     // Notification center, calendar, control center, media flyout, toasts and
@@ -576,9 +578,23 @@ static void ApplyRecord(StyleRecord& rec, const Settings& s, bool want) {
         } else if (rec.kind & TK_CHILD) {
             // kind 3: make transparent while enabled, restore otherwise
             SetBackground(fe, want ? nullptr : rec.origBackground);
+        } else if (rec.kind & TK_SHADOW) {
+            // Native drop shadow element of the Start / search panel (Border with
+            // ThemeShadow). Keep it, but reshape it to match the panel corner radius.
+            if (rec.hasCorner) {
+                if (want) {
+                    float r = (float)s.cornerRadius;
+                    SetCornerRadius(fe, wux::CornerRadius{r, r, r, r});
+                } else {
+                    SetCornerRadius(fe, rec.origCorner);
+                }
+            }
         }
         // Appearance extensions for panel backgrounds: corner radius, border, shadow.
-        if (rec.kind & TK_BG) {
+        // Search-box elements keep their native pill shape and skip the panel
+        // border/shadow: ThemeShadow on the search-box template renders offset
+        // from the visible pill, and overriding the pill radius breaks its look.
+        if ((rec.kind & TK_BG) && !(rec.kind & TK_SEARCH)) {
             auto uie = fe.as<wux::UIElement>();
             if (rec.hasCorner) {
                 if (want) {
@@ -613,11 +629,15 @@ static void ApplyRecord(StyleRecord& rec, const Settings& s, bool want) {
                 }
             }
             if (rec.hasShadow) {
-                if (want && s.shadow) {
+                // The Start menu has its own native shadow element (StartDropShadow /
+                // SearchHost dropshadow) that is reshaped via TK_SHADOW, so do not add
+                // a second ThemeShadow here (it renders offset from the panel).
+                bool nativeShadow = ((Role)g_role.load(std::memory_order_relaxed) == Role::StartMenu);
+                if (!nativeShadow && want && s.shadow) {
                     if (!rec.workShadow) rec.workShadow = wuim::ThemeShadow();
                     uie.Shadow(rec.workShadow);
                     uie.Translation(winrt::Windows::Foundation::Numerics::float3{ 0.0f, 0.0f, 32.0f });
-                } else {
+                } else if (!nativeShadow || !want) {
                     uie.Shadow(rec.origShadow);
                     uie.Translation(rec.origTranslation);
                 }
@@ -751,7 +771,7 @@ private:
                         std::wstring name(fe.Name().c_str());
                         int kind = TargetKind(name);
                         if (kind) {
-                            if ((kind & (TK_OVERLAY | TK_SEARCH)) || CanHaveBackground(fe)) {
+                            if ((kind & (TK_OVERLAY | TK_SEARCH | TK_SHADOW)) || CanHaveBackground(fe)) {
                                 OnElementSeen(fe, kind);
                             }
                             if (g_uiSettings.log) {
@@ -976,6 +996,7 @@ static std::atomic<bool> g_tapReady{ false };
 static std::atomic<bool> g_tapInProgress{ false };
 
 static HWND FindTargetWindow();
+static HWND FindOwnWindow(const wchar_t* wantClass);
 
 // The Start/Search window itself stays "visible" even while the menu is
 // closed, so detect the open state from the foreground window instead: while
