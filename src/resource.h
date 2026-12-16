@@ -11,5 +11,6 @@
 #define IDM_AUTOSTART   2201
 #define IDM_LOG         2202
 #define IDM_EXIT        2203
+#define IDM_ICONS       2204
 
 #endif

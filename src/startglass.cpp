@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <commctrl.h>
 #include <tlhelp32.h>
 #include <appmodel.h>
 #include <winternl.h>
@@ -17,6 +18,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdarg>
+#include <cstdlib>
 #include <atomic>
 #include "resource.h"
 
@@ -28,8 +30,13 @@ static const wchar_t* kRegKey = L"Software\\StartGlass";
 
 static const UINT WM_TRAY_MSG = WM_APP + 1;
 static const UINT WM_APP_CMD = WM_APP + 2;
+static const UINT WM_DESK_TOGGLE = WM_APP + 3;
 
-enum CmdId { CMD_TOGGLE = 1, CMD_ENABLE, CMD_DISABLE, CMD_MODE, CMD_OPACITY, CMD_COLOR, CMD_LOG, CMD_EXIT, CMD_AUTOSTART };
+enum CmdId {
+    CMD_TOGGLE = 1, CMD_ENABLE, CMD_DISABLE, CMD_MODE, CMD_OPACITY, CMD_COLOR,
+    CMD_LOG, CMD_EXIT, CMD_AUTOSTART,
+    CMD_TOGGLE_ICONS, CMD_HIDE_ICONS, CMD_SHOW_ICONS
+};
 
 struct Settings {
     bool enabled = true;
@@ -558,6 +565,210 @@ static DWORD WINAPI WatcherProc(LPVOID) {
 }
 
 // ---------------------------------------------------------------------------
+// Desktop icon hiding (merged from DeskHide):
+// double-click empty desktop toggles desktop icons through Explorer's own
+// "show desktop icons" command (WM_COMMAND 0x7402 on SHELLDLL_DefView).
+// ---------------------------------------------------------------------------
+
+static const UINT TIMER_DESK_POLL = 1;
+
+static HHOOK g_deskHook = nullptr;
+static HWND g_deskLv = nullptr;      // desktop SysListView32
+static HWND g_deskDv = nullptr;      // desktop SHELLDLL_DefView
+static bool g_weHidIcons = false;    // we hid the icons -> restore on exit
+static bool g_deskPollMode = false;
+static bool g_btnDown = false;
+static DWORD g_prevTime = 0;
+static POINT g_prevPt = { 0, 0 };
+static bool g_prevDesktop = false;
+
+struct DeskFindCtx { HWND dv; HWND lv; };
+
+static BOOL CALLBACK DeskEnumChildProc(HWND h, LPARAM lp) {
+    DeskFindCtx* c = reinterpret_cast<DeskFindCtx*>(lp);
+    wchar_t cls[64];
+    if (!GetClassNameW(h, cls, _countof(cls))) return TRUE;
+    if (_wcsicmp(cls, L"SHELLDLL_DefView") == 0) {
+        c->dv = h;
+        HWND lv = FindWindowExW(h, nullptr, L"SysListView32", nullptr);
+        if (lv) { c->lv = lv; return FALSE; }
+    }
+    return TRUE;
+}
+
+static BOOL CALLBACK DeskEnumTopProc(HWND h, LPARAM lp) {
+    DeskFindCtx* c = reinterpret_cast<DeskFindCtx*>(lp);
+    wchar_t cls[64];
+    if (!GetClassNameW(h, cls, _countof(cls))) return TRUE;
+    if (_wcsicmp(cls, L"Progman") != 0 && _wcsicmp(cls, L"WorkerW") != 0) return TRUE;
+    if (!IsWindowVisible(h)) return TRUE;
+    EnumChildWindows(h, DeskEnumChildProc, lp);
+    return c->lv ? FALSE : TRUE;
+}
+
+static void RefreshDesktopHandles(bool force) {
+    if (!force && g_deskLv && IsWindow(g_deskLv)) {
+        if (!g_deskDv || !IsWindow(g_deskDv)) g_deskDv = GetParent(g_deskLv);
+        return;
+    }
+    DeskFindCtx c = { nullptr, nullptr };
+    EnumWindows(DeskEnumTopProc, reinterpret_cast<LPARAM>(&c));
+    g_deskDv = c.dv;
+    g_deskLv = c.lv;
+    Log(L"desktop handles: dv=%p lv=%p", (void*)g_deskDv, (void*)g_deskLv);
+}
+
+static bool IsDesktopRoot(HWND root) {
+    wchar_t cls[64];
+    if (!root || !GetClassNameW(root, cls, _countof(cls))) return false;
+    return _wcsicmp(cls, L"Progman") == 0 || _wcsicmp(cls, L"WorkerW") == 0;
+}
+
+static bool IsDesktopPoint(POINT pt) {
+    HWND h = WindowFromPoint(pt);
+    if (!h) return false;
+    return IsDesktopRoot(GetAncestor(h, GA_ROOT));
+}
+
+// 0 = nothing selected, 1 = something selected, -1 = unknown
+static int DesktopSelectionState() {
+    RefreshDesktopHandles(false);
+    if (!g_deskLv) return -1;
+    DWORD_PTR result = 0;
+    LRESULT ok = SendMessageTimeoutW(g_deskLv, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED,
+                                     SMTO_ABORTIFHUNG | SMTO_BLOCK, 50, &result);
+    if (!ok) return -1;
+    return (result == (DWORD_PTR)-1) ? 0 : 1;
+}
+
+static bool IconsVisible() {
+    RefreshDesktopHandles(false);
+    return g_deskLv && IsWindowVisible(g_deskLv);
+}
+
+static void NotifyBalloon(const wchar_t* text) {
+    if (!g_trayAdded || !g_hwnd) return;
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_WARNING;
+    lstrcpynW(nid.szInfoTitle, L"StartGlass", 64);
+    lstrcpynW(nid.szInfo, text, 256);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+// Toggle through Explorer's own "show desktop icons" command so the state is
+// native and survives Explorer restarts; fall back to ShowWindow if needed.
+static bool ApplyIconsVisible(bool show) {
+    RefreshDesktopHandles(true);
+    if (!g_deskLv || !g_deskDv) { Log(L"desktop icons: windows not found"); return false; }
+
+    bool vis = IsWindowVisible(g_deskLv) != FALSE;
+    if (vis == show) return true;
+
+    DWORD_PTR r = 0;
+    SetLastError(0);
+    LRESULT sendOk = SendMessageTimeoutW(g_deskDv, WM_COMMAND, 0x7402, 0,
+                        SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, &r);
+    DWORD sendErr = GetLastError();
+    Log(L"desktop icons: WM_COMMAND 0x7402 dv=%p ok=%d r=%p err=%lu",
+        (void*)g_deskDv, (int)sendOk, (void*)r, (unsigned long)sendErr);
+
+    // Access denied means UIPI dropped it: do not burn a second waiting.
+    bool hopeless = (!sendOk && sendErr == ERROR_ACCESS_DENIED);
+    for (int i = 0; !hopeless && i < 40; ++i) {
+        if (!g_deskLv || !IsWindow(g_deskLv)) RefreshDesktopHandles(true);
+        if (g_deskLv && IsWindow(g_deskLv) && ((IsWindowVisible(g_deskLv) != FALSE) == show)) {
+            g_weHidIcons = !show;
+            Log(L"desktop icons: native toggle ok, visible=%d", (int)show);
+            return true;
+        }
+        Sleep(25);
+    }
+
+    // fallback: plain window visibility
+    RefreshDesktopHandles(true);
+    if (g_deskLv) {
+        SetLastError(0);
+        BOOL sw = ShowWindow(g_deskLv, show ? SW_SHOW : SW_HIDE);
+        Log(L"desktop icons: ShowWindow(%d)=%d err=%lu visible_now=%d",
+            (int)show, (int)sw, (unsigned long)GetLastError(),
+            (int)(IsWindowVisible(g_deskLv) != FALSE));
+        if ((IsWindowVisible(g_deskLv) != FALSE) == show) {
+            g_weHidIcons = !show;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void ToggleDesktopIcons() {
+    RefreshDesktopHandles(true);
+    if (!g_deskLv) { Log(L"desktop icons: desktop listview not found"); return; }
+    bool vis = IconsVisible();
+    Log(L"desktop icons: visible before=%d", (int)vis);
+    if (!ApplyIconsVisible(!vis))
+        NotifyBalloon(L"无法切换桌面图标：权限不足。请把 StartGlass.exe 放到本地普通目录后再试。");
+}
+
+static void RestoreIconsIfWeHid() {
+    if (!g_weHidIcons) return;
+    Log(L"desktop icons: restoring on exit");
+    ApplyIconsVisible(true);
+    g_weHidIcons = false;
+}
+
+// Returns true when this click completed a double-click on the bare desktop.
+static bool HandleDesktopClick(POINT pt, DWORD msgTime) {
+    if (!IsDesktopPoint(pt)) {
+        g_prevDesktop = false;
+        return false;
+    }
+    int sel = DesktopSelectionState();   // state BEFORE this click is processed
+    bool noSel = (sel == 0);
+    int halfW = GetSystemMetrics(SM_CXDOUBLECLK) / 2;
+    int halfH = GetSystemMetrics(SM_CYDOUBLECLK) / 2;
+    bool isDouble = g_prevDesktop && noSel
+                 && (DWORD)(msgTime - g_prevTime) <= GetDoubleClickTime()
+                 && abs(pt.x - g_prevPt.x) <= halfW
+                 && abs(pt.y - g_prevPt.y) <= halfH;
+    if (isDouble) {
+        Log(L"desktop double-click at (%ld,%ld), no selection -> toggle icons", pt.x, pt.y);
+        g_prevDesktop = false;
+        return true;
+    }
+    g_prevDesktop = true;
+    g_prevTime = msgTime;
+    g_prevPt = pt;
+    return false;
+}
+
+static LRESULT CALLBACK DeskMouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    if (nCode == HC_ACTION && wParam == WM_LBUTTONDOWN) {
+        MSLLHOOKSTRUCT* ms = reinterpret_cast<MSLLHOOKSTRUCT*>(lParam);
+        if (HandleDesktopClick(ms->pt, ms->time)) {
+            // Never touch Explorer from inside a global hook: post instead.
+            PostMessageW(g_hwnd, WM_DESK_TOGGLE, 0, 0);
+        }
+    }
+    return CallNextHookEx(g_deskHook, nCode, wParam, lParam);
+}
+
+static void DeskPollTick() {
+    bool down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    if (down && !g_btnDown) {
+        POINT pt;
+        GetCursorPos(&pt);
+        if (HandleDesktopClick(pt, GetTickCount())) {
+            PostMessageW(g_hwnd, WM_DESK_TOGGLE, 0, 0);
+        }
+    }
+    g_btnDown = down;
+}
+
+// ---------------------------------------------------------------------------
 // Tray UI
 // ---------------------------------------------------------------------------
 
@@ -572,8 +783,10 @@ static void UpdateTrayTooltip() {
     nid.hWnd = g_hwnd;
     nid.uID = 1;
     nid.uFlags = NIF_TIP;
-    _snwprintf_s(nid.szTip, _countof(nid.szTip), _TRUNCATE, L"StartGlass - %ls",
-                 s.enabled ? L"透明效果已启用" : L"透明效果已关闭");
+    bool iconsShown = IconsVisible();
+    _snwprintf_s(nid.szTip, _countof(nid.szTip), _TRUNCATE, L"StartGlass - %ls%ls",
+                 s.enabled ? L"透明效果已启用" : L"透明效果已关闭",
+                 iconsShown ? L"" : L"，桌面图标已隐藏");
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
@@ -636,6 +849,21 @@ static void ApplyCmd(int cmd, int arg) {
         SetAutostart(arg != 0);
         return;
     }
+    if (cmd == CMD_TOGGLE_ICONS) {
+        ToggleDesktopIcons();
+        UpdateTrayTooltip();
+        return;
+    }
+    if (cmd == CMD_HIDE_ICONS) {
+        ApplyIconsVisible(false);
+        UpdateTrayTooltip();
+        return;
+    }
+    if (cmd == CMD_SHOW_ICONS) {
+        ApplyIconsVisible(true);
+        UpdateTrayTooltip();
+        return;
+    }
     bool changed = false;
     Settings snapshot;
     EnterCriticalSection(&g_lock);
@@ -696,7 +924,7 @@ static void ShowTrayMenu() {
     AppendMenuW(menu, MF_STRING | (s.mode == 0 ? MF_CHECKED : 0), IDM_MODE_CLEAR, L"完全透明");
     AppendMenuW(menu, MF_STRING | (s.mode == 1 ? MF_CHECKED : 0), IDM_MODE_ACRYLIC, L"亚克力模糊");
     HMENU sub = CreatePopupMenu();
-    const int levels[] = { 5, 10, 20, 30, 40, 50, 60, 70, 80 };
+    const int levels[] = { 1, 5, 10, 20, 30, 40, 50, 60, 70, 80 };
     for (int lv : levels) {
         wchar_t label[32];
         _snwprintf_s(label, _countof(label), _TRUNCATE, L"%d%%", lv);
@@ -704,6 +932,8 @@ static void ShowTrayMenu() {
                     IDM_OPACITY_BASE + lv, label);
     }
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)sub, L"亚克力浓度");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, IDM_ICONS, IconsVisible() ? L"隐藏桌面图标" : L"显示桌面图标");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (IsAutostart() ? MF_CHECKED : 0), IDM_AUTOSTART, L"开机自启");
     AppendMenuW(menu, MF_STRING | (s.log ? MF_CHECKED : 0), IDM_LOG, L"写入日志");
@@ -737,6 +967,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         else if (id == IDM_MODE_CLEAR) ApplyCmd(CMD_MODE, 0);
         else if (id == IDM_MODE_ACRYLIC) ApplyCmd(CMD_MODE, 1);
         else if (id >= IDM_OPACITY_BASE && id <= IDM_OPACITY_BASE + 100) ApplyCmd(CMD_OPACITY, id - IDM_OPACITY_BASE);
+        else if (id == IDM_ICONS) ApplyCmd(CMD_TOGGLE_ICONS, 0);
         else if (id == IDM_AUTOSTART) ApplyCmd(CMD_AUTOSTART, IsAutostart() ? 0 : 1);
         else if (id == IDM_LOG) {
             bool on;
@@ -749,22 +980,35 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     if (g_wmTaskbarCreated != 0 && msg == g_wmTaskbarCreated) {
         g_trayAdded = false;
+        RefreshDesktopHandles(true);
         AddTrayIcon();
+        return 0;
+    }
+    if (msg == WM_DESK_TOGGLE) {
+        ToggleDesktopIcons();
+        UpdateTrayTooltip();
         return 0;
     }
     switch (msg) {
     case WM_QUERYENDSESSION:
+        RestoreIconsIfWeHid();
         return TRUE;
     case WM_ENDSESSION:
         if (wp != 0) {
+            RestoreIconsIfWeHid();
             g_active = false;
             PublishSettings();
         }
+        return 0;
+    case WM_TIMER:
+        if (wp == TIMER_DESK_POLL && g_deskPollMode) DeskPollTick();
         return 0;
     case WM_CLOSE:
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
+        RestoreIconsIfWeHid();
+        if (g_deskHook) { UnhookWindowsHookEx(g_deskHook); g_deskHook = nullptr; }
         g_running = false;
         g_active = false;
         PublishToAllDirs();
@@ -795,29 +1039,37 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     std::vector<std::pair<int, int>> cmds;
     bool cliAutostart = false, cliNoAutostart = false, cliLog = false, cliNoLog = false;
     bool cliExit = false;
+    bool cliIconCmd = false;
+    bool hasNonIconArg = false;
     std::wstring logFileArg;
 
     for (int i = 1; i < argc; ++i) {
         std::wstring a = argv[i];
-        if (a == L"--toggle") cmds.push_back({ CMD_TOGGLE, 0 });
-        else if (a == L"--enable") cmds.push_back({ CMD_ENABLE, 0 });
-        else if (a == L"--disable") cmds.push_back({ CMD_DISABLE, 0 });
+        if (a == L"--toggle") { cmds.push_back({ CMD_TOGGLE, 0 }); hasNonIconArg = true; }
+        else if (a == L"--enable") { cmds.push_back({ CMD_ENABLE, 0 }); hasNonIconArg = true; }
+        else if (a == L"--disable") { cmds.push_back({ CMD_DISABLE, 0 }); hasNonIconArg = true; }
         else if (a == L"--mode" && i + 1 < argc) {
             std::wstring m = argv[++i];
             int v = (m == L"acrylic" || m == L"1") ? 1 : 0;
             cmds.push_back({ CMD_MODE, v });
+            hasNonIconArg = true;
         } else if (a == L"--opacity" && i + 1 < argc) {
             cmds.push_back({ CMD_OPACITY, _wtoi(argv[++i]) });
+            hasNonIconArg = true;
         } else if (a == L"--color" && i + 1 < argc) {
             wchar_t* end = nullptr;
             DWORD c = (DWORD)wcstoul(argv[++i], &end, 16);
             cmds.push_back({ CMD_COLOR, (int)(c & 0xFFFFFF) });
-        } else if (a == L"--log") cliLog = true;
-        else if (a == L"--nolog") cliNoLog = true;
-        else if (a == L"--autostart") cliAutostart = true;
-        else if (a == L"--no-autostart") cliNoAutostart = true;
-        else if (a == L"--exit") cliExit = true;
-        else if (a == L"--logfile" && i + 1 < argc) logFileArg = argv[++i];
+            hasNonIconArg = true;
+        } else if (a == L"--log") { cliLog = true; hasNonIconArg = true; }
+        else if (a == L"--nolog") { cliNoLog = true; hasNonIconArg = true; }
+        else if (a == L"--autostart") { cliAutostart = true; hasNonIconArg = true; }
+        else if (a == L"--no-autostart") { cliNoAutostart = true; hasNonIconArg = true; }
+        else if (a == L"--exit") { cliExit = true; hasNonIconArg = true; }
+        else if (a == L"--logfile" && i + 1 < argc) { logFileArg = argv[++i]; hasNonIconArg = true; }
+        else if (a == L"--toggle-icons") { cmds.push_back({ CMD_TOGGLE_ICONS, 0 }); cliIconCmd = true; }
+        else if (a == L"--hide-icons") { cmds.push_back({ CMD_HIDE_ICONS, 0 }); cliIconCmd = true; }
+        else if (a == L"--show-icons") { cmds.push_back({ CMD_SHOW_ICONS, 0 }); cliIconCmd = true; }
     }
     if (argc > 0) LocalFree(argv);
 
@@ -885,6 +1137,32 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         Log(L"no running instance to exit");
         return 0;
     }
+    if (cliIconCmd) {
+        for (const auto& c : cmds) {
+            if (c.first == CMD_TOGGLE_ICONS || c.first == CMD_HIDE_ICONS ||
+                c.first == CMD_SHOW_ICONS) {
+                ApplyCmd(c.first, 0);
+            }
+        }
+        if (!hasNonIconArg) return 0;
+    }
+
+    // DeskHide is superseded by StartGlass: stop the old instance (its clean
+    // exit restores icons it hid) and drop its autostart entry so only one
+    // tray icon remains.
+    {
+        HWND oldDeskHide = FindWindowW(L"DeskHideMainWindow", nullptr);
+        if (oldDeskHide) {
+            PostMessageW(oldDeskHide, WM_CLOSE, 0, 0);
+            Log(L"migration: asked old DeskHide instance to exit");
+        }
+        HKEY rk = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &rk) == ERROR_SUCCESS) {
+            if (RegDeleteValueW(rk, L"DeskHide") == ERROR_SUCCESS)
+                Log(L"migration: removed old DeskHide autostart entry");
+            RegCloseKey(rk);
+        }
+    }
 
     g_icon = reinterpret_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON,
                                                GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
@@ -920,6 +1198,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
     HANDLE th = CreateThread(nullptr, 0, &WatcherProc, nullptr, 0, nullptr);
     if (th) CloseHandle(th);
+
+    g_deskHook = SetWindowsHookExW(WH_MOUSE_LL, DeskMouseProc, hInst, 0);
+    if (!g_deskHook) {
+        Log(L"desktop hook failed (%lu), falling back to polling", GetLastError());
+        g_deskPollMode = true;
+        SetTimer(g_hwnd, TIMER_DESK_POLL, 10, nullptr);
+    } else {
+        Log(L"desktop hook installed");
+    }
 
     g_active = true;
     PublishSettings();
